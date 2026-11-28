@@ -87,6 +87,7 @@ function AutomationForm({
     dailyDigestHour: initial.dailyDigestHour,
     notifyOnServerOffline: initial.notifyOnServerOffline,
     trafficAlertThresholdPct: initial.trafficAlertThresholdPct,
+    lowBalanceThresholdUsd: initial.lowBalanceThresholdUsd ?? 5,
     autoAdvanceSubscriptions: initial.autoAdvanceSubscriptions,
     autoSyncEnabled: initial.autoSyncEnabled,
     autoSyncIntervalHours: initial.autoSyncIntervalHours,
@@ -128,18 +129,22 @@ function AutomationForm({
       await Promise.all([
         client.invalidateQueries({ queryKey: ['system-automation'] }),
         client.invalidateQueries({ queryKey: ['subscriptions'] }),
+        client.invalidateQueries({ queryKey: ['accounts'] }),
         client.invalidateQueries({ queryKey: ['domains'] }),
         client.invalidateQueries({ queryKey: ['servers'] }),
         client.invalidateQueries({ queryKey: ['ips'] }),
         client.invalidateQueries({ queryKey: ['integrations'] }),
         client.invalidateQueries({ queryKey: ['nav-counts'] }),
       ]);
+      const baseToast = t('巡检完成：顺延 {adv} 笔订阅 · 同步 {sync} 个云平台 · 临期待办 {exp} 项', {
+        adv: res.subscriptionsAdvanced,
+        sync: res.providersSynced,
+        exp: res.expiringCount,
+      });
       void message.success(
-        t('巡检完成：顺延 {adv} 笔订阅 · 同步 {sync} 个云平台 · 临期待办 {exp} 项', {
-          adv: res.subscriptionsAdvanced,
-          sync: res.providersSynced,
-          exp: res.expiringCount,
-        }),
+        res.lowBalanceAlerts > 0
+          ? `${baseToast} · ${t('余额预警 {count} 项', { count: res.lowBalanceAlerts })}`
+          : baseToast,
       );
     },
     onError: (err) => {
@@ -339,6 +344,22 @@ function AutomationForm({
               value={draft.trafficAlertThresholdPct}
               onChange={v => setDraft(prev => ({ ...prev, trafficAlertThresholdPct: Number(v ?? 85) }))}
               suffix="%"
+              style={{ width: 96 }}
+            />
+          </div>
+
+          <div className="settings-policy-row">
+            <div>
+              <strong>{t('API 余额不足预警阈值')}</strong>
+              <span>{t('当已同步 API 账户可用余额低于该美元基准（人民币按 7x、积分按 20x 折算）时推送告警（设为 0 关闭）')}</span>
+            </div>
+            <InputNumber
+              min={0}
+              max={10000}
+              step={1}
+              value={draft.lowBalanceThresholdUsd}
+              onChange={v => setDraft(prev => ({ ...prev, lowBalanceThresholdUsd: Number(v ?? 5) }))}
+              prefix="$"
               style={{ width: 96 }}
             />
           </div>

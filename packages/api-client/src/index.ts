@@ -5,6 +5,7 @@ export * from './domains';
 export * from './integrations';
 export * from './ips';
 export * from './servers';
+export * from './shares';
 export * from './subscriptions';
 export * from './system';
 export * from './vault';

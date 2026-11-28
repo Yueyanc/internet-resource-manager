@@ -1,12 +1,14 @@
-import type {
-  Account,
-  Domain,
-  IpNode,
-  Preferences,
-  ProviderConnection,
-  ServerHost,
-  Subscription,
+import {
+  type Account,
+  type Domain,
+  type IpNode,
+  type Preferences,
+  type ProviderConnection,
+  type ServerHost,
+  type Subscription,
+  syncIntegration,
 } from '@irm/api-client';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Alert, App, Button, Checkbox, Descriptions, Drawer, Progress } from 'antd';
 import dayjs from 'dayjs';
@@ -14,6 +16,7 @@ import {
   ArrowRight,
   ArrowUpRight,
   CheckCircle2,
+  Cloud,
   Copy,
   CreditCard,
   Crown,
@@ -24,11 +27,21 @@ import {
   LockKeyhole,
   Network,
   Pencil,
+  RefreshCw,
   Server,
+  Share2,
+  Wallet,
 } from 'lucide-react';
 import { useState } from 'react';
 
 import { usePreferences } from '../../../app/preferences-context';
+import { errorMessage } from '../../../shared/errors';
+import {
+  type CloudSyncProviderKey,
+  evaluateQuotaSeverity,
+  formatQuotaAmount,
+  resolveAccountSyncProvider,
+} from '../../integrations/provider-matching';
 import { ServiceMark } from '../../subscriptions/components/service-mark';
 import { cycleLabel, displayMoney } from '../../subscriptions/utils/subscription-display';
 import { monthlyCost } from '../../subscriptions/utils/subscription-metrics';
@@ -57,8 +70,10 @@ export function AccountDetails({
   linkedConnections = [],
   onClose,
   onEdit,
+  onShare,
   onSelectAccount,
   onOpenCloudSettings,
+  onConnectQuota,
   onCheckin,
   checkingIn,
 }: {
@@ -74,15 +89,47 @@ export function AccountDetails({
   linkedConnections?: ProviderConnection[];
   onClose: () => void;
   onEdit: () => void;
+  onShare?: () => void;
   onSelectAccount: (id: string) => void;
   onOpenCloudSettings?: () => void;
+  onConnectQuota?: (provider: CloudSyncProviderKey) => void;
   onCheckin: () => Promise<unknown>;
   checkingIn: boolean;
 }) {
   const { t, locale } = usePreferences();
   const { modal, message } = App.useApp();
+  const client = useQueryClient();
   const vault = useVault();
   const [revealPassword, setRevealPassword] = useState(false);
+
+  const syncProvider = resolveAccountSyncProvider(value);
+  const quotaConn = linkedConnections.find(c => c.stats.balanceKnown) ?? linkedConnections[0];
+
+  const refreshQuotaMut = useMutation({
+    mutationFn: (connId: string) => syncIntegration(connId),
+    onSuccess: async (res) => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['integrations'] }),
+        client.invalidateQueries({ queryKey: ['accounts'] }),
+        client.invalidateQueries({ queryKey: ['domains'] }),
+        client.invalidateQueries({ queryKey: ['servers'] }),
+        client.invalidateQueries({ queryKey: ['ips'] }),
+      ]);
+      if (res.syncStats?.balanceKnown) {
+        void message.success(
+          t('同步完成：当前可用余额 {amount} · 账号台账已关联校准', {
+            amount: formatQuotaAmount(res.syncStats.quotaBalance, res.syncStats.quotaUnit),
+          }),
+        );
+      }
+      else {
+        void message.success(t('已同步最新账号状态'));
+      }
+    },
+    onError: (err) => {
+      void message.error(errorMessage(err, locale));
+    },
+  });
 
   const secretSummary = vault.summariesById.get(value.id);
   const decryptedSecret = vault.secretsById.get(value.id);
@@ -266,6 +313,9 @@ export function AccountDetails({
       footer={(
         <div className="detail-actions">
           <Button icon={<Pencil size={14} />} onClick={onEdit}>{t('编辑账号')}</Button>
+          {onShare && !value.archived && (
+            <Button icon={<Share2 size={14} />} onClick={onShare}>{t('分享账号')}</Button>
+          )}
           {value.keepaliveCycle !== 'none' && (
             <Button
               type="primary"
@@ -295,6 +345,87 @@ export function AccountDetails({
           <span>{`${value.identifier} · ${value.region}`}</span>
         </div>
       </div>
+
+      {quotaConn && (quotaConn.stats.balanceKnown || quotaConn.stats.twoFactorVerified || quotaConn.status === 'error') && (
+        <div className="vault-detail-card">
+          <div className="vault-detail-card-head">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[13.5px]">
+              <Wallet size={14} />
+              {t('API 实时余额与只读监控')}
+            </span>
+            <Button
+              size="small"
+              icon={<RefreshCw size={12.5} className={refreshQuotaMut.isPending ? 'animate-spin' : ''} />}
+              loading={refreshQuotaMut.isPending}
+              onClick={() => refreshQuotaMut.mutate(quotaConn.id)}
+            >
+              {t('刷新余额')}
+            </Button>
+          </div>
+          <div className="flex items-center justify-between flex-wrap gap-2 mt-2">
+            <div className="flex items-center flex-wrap gap-2">
+              {quotaConn.stats.balanceKnown && (
+                <span className={`account-meta-pill ${evaluateQuotaSeverity(quotaConn.stats) === 'danger' ? 'is-danger' : evaluateQuotaSeverity(quotaConn.stats) === 'warn' ? 'is-warn' : 'is-safe'}`}>
+                  <Wallet size={12} />
+                  <strong>
+                    {t('余额 {amount}', {
+                      amount: formatQuotaAmount(quotaConn.stats.quotaBalance, quotaConn.stats.quotaUnit),
+                    })}
+                  </strong>
+                </span>
+              )}
+              {quotaConn.stats.quotaUsedMonth > 0 && (
+                <span className="account-mini-tag">
+                  {t('已用 {amount}', {
+                    amount: formatQuotaAmount(quotaConn.stats.quotaUsedMonth, quotaConn.stats.quotaUnit),
+                  })}
+                </span>
+              )}
+              {quotaConn.stats.keyExpiresAt && (
+                <span className="account-mini-tag">
+                  {t('密钥到期 {date}', { date: quotaConn.stats.keyExpiresAt })}
+                </span>
+              )}
+              {quotaConn.stats.twoFactorVerified && (
+                <span className="account-meta-pill is-safe">{t('2FA 已核验')}</span>
+              )}
+            </div>
+            {quotaConn.lastSyncedAt && (
+              <span className="text-xs opacity-70">
+                {t('上次同步：{time}', { time: dayjs(quotaConn.lastSyncedAt).format('MM-DD HH:mm') })}
+              </span>
+            )}
+          </div>
+          {quotaConn.lastError && (
+            <Alert type="error" showIcon className="mt-2" title={quotaConn.lastError} />
+          )}
+        </div>
+      )}
+
+      {!quotaConn && syncProvider && onConnectQuota && !value.archived && (
+        <div className="vault-detail-card">
+          <div className="vault-detail-card-head">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[13.5px]">
+              <Cloud size={14} />
+              {t('官方只读 API 监控')}
+            </span>
+            <Button
+              size="small"
+              type="primary"
+              icon={<Cloud size={13} />}
+              onClick={() => {
+                onClose();
+                onConnectQuota(syncProvider);
+              }}
+            >
+              {t('接入余额监控')}
+            </Button>
+          </div>
+          <p className="vault-detail-locked-note">
+            {t('该平台支持通过只读 API 自动拉取账户可用余额、配额状态或两步验证安全核验，并在余额不足时触发巡检预警。')}
+          </p>
+        </div>
+      )}
 
       {hasAnyVaultRecord && (
         <div className="vault-detail-card">

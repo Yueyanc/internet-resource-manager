@@ -51,6 +51,24 @@ type AccountSecret struct {
 	UpdatedAt        string `json:"updated_at"`
 }
 
+type AccountShare struct {
+	ID               string `json:"id"`
+	AccountID        string `json:"account_id"`
+	TokenHash        string `json:"token_hash"`
+	Label            string `json:"label"`
+	Ciphertext       string `json:"ciphertext"`
+	PasscodeHash     string `json:"passcode_hash"`
+	HasPassword      int64  `json:"has_password"`
+	HasTotp          int64  `json:"has_totp"`
+	HasRecoveryCodes int64  `json:"has_recovery_codes"`
+	MaxViews         int64  `json:"max_views"`
+	ViewCount        int64  `json:"view_count"`
+	ExpiresAt        string `json:"expires_at"`
+	RevokedAt        string `json:"revoked_at"`
+	LastAccessedAt   string `json:"last_accessed_at"`
+	CreatedAt        string `json:"created_at"`
+}
+
 type Administrator struct {
 	ID           int64  `json:"id"`
 	Username     string `json:"username"`

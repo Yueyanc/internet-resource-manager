@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type TailscaleAdapter struct {
@@ -271,5 +272,221 @@ func (a *TailscaleAdapter) Fetch(ctx context.Context, creds Credentials) (Unifie
 	if tailnetSuffix != "" {
 		snap.AccountNames = []string{tailnetSuffix}
 	}
+	return snap, nil
+}
+
+// ============================================================================
+// ZeroTier Central API v1 (Networks + Authorized Overlay Members)
+// ============================================================================
+
+type ZeroTierAdapter struct {
+	BaseURL    string
+	HTTPClient *http.Client
+}
+
+func (a *ZeroTierAdapter) ProviderKey() string { return "zerotier" }
+
+func (a *ZeroTierAdapter) baseURL() string {
+	if strings.TrimSpace(a.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+	}
+	return "https://api.zerotier.com/api/v1"
+}
+
+func (a *ZeroTierAdapter) client() *http.Client {
+	if a.HTTPClient != nil {
+		return a.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (a *ZeroTierAdapter) ValidateCredentials(creds Credentials) (Credentials, string, error) {
+	tok := creds.Get("apiToken")
+	if len(tok) < 12 || strings.ContainsAny(tok, " \t\r\n") {
+		return nil, "", ErrInvalidCredentials
+	}
+	out := Credentials{"apiToken": tok}
+	if nid := creds.Get("networkId"); nid != "" {
+		if strings.ContainsAny(nid, " \t\r\n/") {
+			return nil, "", ErrInvalidCredentials
+		}
+		out["networkId"] = nid
+	}
+	return out, MaskSecret(tok), nil
+}
+
+func (a *ZeroTierAdapter) getJSON(ctx context.Context, tok, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL()+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "token "+tok)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := a.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUpstreamUnavail, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := readBoundedBody(resp.Body, 8<<20)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrInvalidCredentials
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("ZeroTier Central API (%s) 返回状态 %d", path, resp.StatusCode)
+	}
+	return json.Unmarshal(body, out)
+}
+
+func (a *ZeroTierAdapter) Fetch(ctx context.Context, creds Credentials) (UnifiedSnapshot, error) {
+	clean, _, err := a.ValidateCredentials(creds)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	tok := clean.Get("apiToken")
+	explicitNetID := clean.Get("networkId")
+
+	type ztNetwork struct {
+		ID     string `json:"id"`
+		Config struct {
+			Name string `json:"name"`
+		} `json:"config"`
+	}
+
+	var networks []ztNetwork
+	if explicitNetID != "" {
+		var single ztNetwork
+		if err := a.getJSON(ctx, tok, "/network/"+url.PathEscape(explicitNetID), &single); err != nil {
+			return UnifiedSnapshot{}, err
+		}
+		if single.ID == "" {
+			single.ID = explicitNetID
+		}
+		networks = []ztNetwork{single}
+	} else {
+		if err := a.getJSON(ctx, tok, "/network", &networks); err != nil {
+			return UnifiedSnapshot{}, err
+		}
+	}
+
+	snap := UnifiedSnapshot{
+		Provider: "zerotier",
+		Scopes:   []string{"network:read", "member:read"},
+	}
+
+	seenNode := make(map[string]bool)
+	for idx, netw := range networks {
+		if idx >= 20 || strings.TrimSpace(netw.ID) == "" {
+			continue
+		}
+		netLabel := firstNonEmpty(netw.Config.Name, netw.ID)
+		if len(snap.AccountNames) < 4 {
+			snap.AccountNames = append(snap.AccountNames, netLabel)
+		}
+
+		var members []struct {
+			ID            string `json:"id"`
+			NodeID        string `json:"nodeId"`
+			Name          string `json:"name"`
+			Description   string `json:"description"`
+			LastOnline    int64  `json:"lastOnline"`
+			LastSeen      int64  `json:"lastSeen"`
+			ClientVersion string `json:"clientVersion"`
+			Config        struct {
+				Authorized    bool     `json:"authorized"`
+				IPAssignments []string `json:"ipAssignments"`
+			} `json:"config"`
+		}
+		if err := a.getJSON(ctx, tok, "/network/"+url.PathEscape(netw.ID)+"/member", &members); err != nil {
+			continue
+		}
+
+		consoleURL := "https://my.zerotier.com/network/" + url.PathEscape(netw.ID)
+		for _, m := range members {
+			if !m.Config.Authorized {
+				continue
+			}
+			nodeID := strings.TrimSpace(m.NodeID)
+			if nodeID == "" {
+				nodeID = strings.TrimSpace(m.ID)
+			}
+			if nodeID == "" {
+				continue
+			}
+			host := firstNonEmpty(m.Name, m.Description, "zt-"+nodeID)
+			var v4 string
+			for _, rawIP := range m.Config.IPAssignments {
+				cand := strings.TrimSpace(rawIP)
+				if pfx, perr := netip.ParsePrefix(cand); perr == nil {
+					cand = pfx.Addr().String()
+				}
+				if addr, perr := netip.ParseAddr(cand); perr == nil && addr.Is4() && v4 == "" {
+					v4 = addr.String()
+				}
+			}
+
+			var lastSeenISO string
+			tsMs := m.LastSeen
+			if tsMs <= 0 {
+				tsMs = m.LastOnline
+			}
+			if tsMs > 0 {
+				lastSeenISO = time.UnixMilli(tsMs).UTC().Format(time.RFC3339)
+			}
+
+			srvExtID := "zt:" + nodeID
+			if !seenNode[nodeID] {
+				seenNode[nodeID] = true
+				snap.Servers = append(snap.Servers, SyncedServer{
+					ExternalID:   srvExtID,
+					Name:         host,
+					Hostname:     host,
+					ProviderName: "ZeroTier",
+					Kind:         "homelab",
+					Status:       "active",
+					Region:       "US",
+					Arch:         "amd64",
+					TrafficRule:  "unlimited",
+					PrivateIP:    v4,
+					SSHPort:      22,
+					ConsoleURL:   consoleURL,
+					Tags:         []string{"ZeroTier", netLabel},
+					Meta: ServerProviderMeta{
+						Provider:      "zerotier",
+						ExternalID:    nodeID,
+						LastSeenAt:    lastSeenISO,
+						ClientVersion: m.ClientVersion,
+					},
+				})
+			}
+
+			if v4 != "" {
+				snap.IPs = append(snap.IPs, SyncedIP{
+					ExternalID:     fmt.Sprintf("zt-ip4:%s:%s", netw.ID, nodeID),
+					PresetKey:      "zerotier",
+					Address:        v4,
+					NetworkScope:   "overlay_private",
+					Category:       "overlay_mesh",
+					ProviderName:   "ZeroTier",
+					Label:          fmt.Sprintf("%s (%s)", host, netLabel),
+					Region:         "US",
+					ASNType:        "private",
+					OriginType:     "native",
+					Role:           "overlay",
+					Status:         "active",
+					RiskLevel:      "clean",
+					HostExternalID: srvExtID,
+					HostLabel:      host,
+					ConsoleURL:     consoleURL,
+					Tags:           []string{"ZeroTier", netLabel},
+				})
+			}
+		}
+	}
+
 	return snap, nil
 }

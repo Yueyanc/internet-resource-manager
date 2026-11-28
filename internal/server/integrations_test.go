@@ -580,3 +580,183 @@ func TestMultiProviderUnifiedConnectAndCrossProviderMerge(t *testing.T) {
 		t.Fatalf("expected Porkbun registrar/expiry + preserved Cloudflare DNS records + linked Hetzner server: %+v", mergedDom)
 	}
 }
+
+func TestQuotaIntegrationAccountSyncAndLowBalanceAlert(t *testing.T) {
+	store, err := storage.Open(t.Context(), filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	twoFA := true
+	reg := cloudsync.NewDefaultRegistry(nil)
+	reg.Register(staticAdapter{
+		key: "tikhub",
+		snap: cloudsync.UnifiedSnapshot{
+			Provider:     "tikhub",
+			AccountNames: []string{"ops@tikhub.io"},
+			Scopes:       []string{"user:info:read"},
+			Quota: &cloudsync.QuotaSnapshot{
+				Balance:      2.35,
+				BalanceKnown: true,
+				Unit:         "USD",
+				UsedToday:    0.4,
+				FreeCredit:   1.0,
+			},
+			AccountHint: &cloudsync.SyncedAccountHint{
+				PresetKey:   "tikhub",
+				Platform:    "TikHub",
+				Identifier:  "ops@tikhub.io",
+				Category:    "api_platform",
+				Ecosystem:   "overseas",
+				Region:      "GLOBAL",
+				SecurityURL: "https://user.tikhub.io/",
+			},
+		},
+	})
+	reg.Register(staticAdapter{
+		key: "github",
+		snap: cloudsync.UnifiedSnapshot{
+			Provider:     "github",
+			AccountNames: []string{"yueyanc"},
+			Scopes:       []string{"read:user"},
+			Quota: &cloudsync.QuotaSnapshot{
+				BalanceKnown:     false,
+				TwoFactorEnabled: &twoFA,
+			},
+			AccountHint: &cloudsync.SyncedAccountHint{
+				PresetKey:   "github",
+				Platform:    "GitHub",
+				Identifier:  "yueyanc",
+				Category:    "dev_cloud",
+				Ecosystem:   "overseas",
+				Region:      "US",
+				SecurityURL: "https://github.com/settings/security",
+			},
+		},
+	})
+
+	var webhookPayload string
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		webhookPayload, _ = body["text"].(string)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer webhookSrv.Close()
+
+	h := server.NewHandler(
+		store,
+		nil,
+		server.WithCloudSyncRegistry(reg),
+		server.WithNotificationClient(webhookSrv.Client(), webhookSrv.URL),
+	)
+
+	var sessionCookie *http.Cookie
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://localhost"+path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if sessionCookie != nil {
+			req.AddCookie(sessionCookie)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == "irm_session" {
+				sessionCookie = c
+			}
+		}
+		return rec
+	}
+
+	if res := doReq(http.MethodPost, "/api/v1/auth/setup", `{"username":"admin","password":"strong-password-123"}`); res.Code != http.StatusCreated {
+		t.Fatalf("setup = %d: %s", res.Code, res.Body)
+	}
+
+	// Seed an existing GitHub account with twoFactor: "none" to verify auto-posture upgrade.
+	ghCreate := doReq(http.MethodPost, "/api/v1/accounts", `{
+		"presetKey":"github","platform":"GitHub","identifier":"yueyanc",
+		"category":"dev_cloud","ecosystem":"overseas","region":"US","twoFactor":"none"
+	}`)
+	if ghCreate.Code != http.StatusCreated {
+		t.Fatalf("create github account = %d: %s", ghCreate.Code, ghCreate.Body)
+	}
+	var ghAcct struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(ghCreate.Body.Bytes(), &ghAcct)
+
+	// Connect TikHub without specifying accountId -> should auto-import TikHub account and bind accountId!
+	thConnRes := doReq(http.MethodPost, "/api/v1/integrations/connect", `{"provider":"tikhub","credentials":{"apiKey":"th_secret_123456"}}`)
+	if thConnRes.Code != http.StatusCreated {
+		t.Fatalf("connect tikhub = %d: %s", thConnRes.Code, thConnRes.Body)
+	}
+	var thBody struct {
+		Connection struct {
+			AccountID string            `json:"accountId"`
+			Stats     storage.SyncStats `json:"stats"`
+		} `json:"connection"`
+	}
+	_ = json.Unmarshal(thConnRes.Body.Bytes(), &thBody)
+	if thBody.Connection.AccountID == "" || !thBody.Connection.Stats.BalanceKnown || thBody.Connection.Stats.QuotaBalance != 2.35 {
+		t.Fatalf("expected auto-created accountId + 2.35 USD balance: %+v", thBody.Connection)
+	}
+
+	// Connect GitHub -> should match existing GitHub account and upgrade twoFactor -> "totp".
+	ghConnRes := doReq(http.MethodPost, "/api/v1/integrations/connect", `{"provider":"github","credentials":{"apiToken":"ghp_secret_123456"}}`)
+	if ghConnRes.Code != http.StatusCreated {
+		t.Fatalf("connect github = %d: %s", ghConnRes.Code, ghConnRes.Body)
+	}
+	var ghConnBody struct {
+		Connection struct {
+			AccountID string            `json:"accountId"`
+			Stats     storage.SyncStats `json:"stats"`
+		} `json:"connection"`
+	}
+	_ = json.Unmarshal(ghConnRes.Body.Bytes(), &ghConnBody)
+	if ghConnBody.Connection.AccountID != ghAcct.ID || !ghConnBody.Connection.Stats.TwoFactorVerified {
+		t.Fatalf("expected github connection bound to existing account %s: %+v", ghAcct.ID, ghConnBody.Connection)
+	}
+
+	acctList := doReq(http.MethodGet, "/api/v1/accounts", "")
+	var acctPayload struct {
+		Items []struct {
+			ID        string `json:"id"`
+			Platform  string `json:"platform"`
+			Category  string `json:"category"`
+			TwoFactor string `json:"twoFactor"`
+		} `json:"items"`
+	}
+	_ = json.Unmarshal(acctList.Body.Bytes(), &acctPayload)
+	if len(acctPayload.Items) != 2 {
+		t.Fatalf("expected 2 accounts (existing GitHub + imported TikHub), got %+v", acctPayload.Items)
+	}
+	for _, item := range acctPayload.Items {
+		if item.ID == ghAcct.ID && item.TwoFactor != "totp" {
+			t.Fatalf("expected GitHub account twoFactor upgraded to totp, got %+v", item)
+		}
+	}
+
+	// Configure low-balance alert threshold ($5.00 USD) + webhook and run inspection.
+	saveAuto := doReq(http.MethodPut, "/api/v1/system/automation", `{
+		"expiryLeadDays":14,"dailyDigestHour":9,"notifyOnServerOffline":true,
+		"trafficAlertThresholdPct":85,"lowBalanceThresholdUsd":5,
+		"autoAdvanceSubscriptions":true,"autoSyncEnabled":false,"autoSyncIntervalHours":6,
+		"webhookEnabled":true,"webhookUrl":"`+webhookSrv.URL+`/hook"
+	}`)
+	if saveAuto.Code != http.StatusOK {
+		t.Fatalf("save automation = %d: %s", saveAuto.Code, saveAuto.Body)
+	}
+
+	runAuto := doReq(http.MethodPost, "/api/v1/system/automation/run", "")
+	if runAuto.Code != http.StatusOK {
+		t.Fatalf("run automation = %d: %s", runAuto.Code, runAuto.Body)
+	}
+	var summary server.InspectionSummary
+	_ = json.Unmarshal(runAuto.Body.Bytes(), &summary)
+	if summary.LowBalanceAlerts != 1 || !strings.Contains(webhookPayload, "余额预警") || !strings.Contains(webhookPayload, "$2.35 USD") {
+		t.Fatalf("expected 1 low balance alert for TikHub ($2.35 <= $5.00), summary=%+v payload=%q", summary, webhookPayload)
+	}
+}

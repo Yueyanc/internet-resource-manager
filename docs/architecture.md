@@ -109,6 +109,7 @@ API 失败时统计显示不可用而非 0，归档与支付确认均由用户�
 `recovery_account_id` 与 `sso_account_id` 采用可空自引用外键（`ON DELETE SET NULL`），存储层阻止自环引用与无效 ID，支持在界面统计核心身份枢纽的下游影响面与双向跳转。
 保活打卡（`POST /api/v1/accounts/{id}/checkin`）与订阅顺延采用一致的月末日期截断与 `expectedDate` 乐观并发校验。
 `00007_account_vault` 增量创建物理隔离的 `vault_config` 与 `account_secrets`（`ON DELETE CASCADE`）密文表：采用浏览器端零知识加密方案，由主密码与应急恢复密钥分别通过 Web Crypto `PBKDF2-SHA256`（600,000 次迭代）派生包裹密钥加密随机 256 位 `vault_key`；账号密码、`otpauth://` / Base32 TOTP 种子与一次性恢复码在浏览器内存以 `AES-256-GCM`（绑定 `accountId` 作为 AAD 防密文串改调包）加密后上传，Go 后端与 SQLite 全程不接触明文或主密码，换任意浏览器凭同一主密码即可拉取盐值与包裹密钥在内存解锁，并在前端按 RFC 6238 实时计算 6/8 位动态验证码（15 分钟无操作自动清空内存密钥锁定）。
+`00016_account_shares` 增量创建 `account_shares`（`ON DELETE CASCADE`）支持端到端加密的临时账号分享：浏览器为每次分享生成一次性 256 位随机密钥，以 `AES-256-GCM`（AAD `irm-share-v1`）加密所选凭据快照（登录标识、密码、TOTP 配置、恢复码或备注）后上传密文，随机解密密钥仅置于分享链接 `#` 片段中（绝不随 HTTP 请求上传或落盘）；服务端仅保存链接令牌的 SHA-256 摘要、过期时间、可选最大查看次数与可选 Argon2id 访问提取码，通过公开接口 `/api/v1/shares/{token}`（只读元数据，不消耗次数）与 `/api/v1/shares/{token}/reveal`（原子扣减次数、防爆破限流并强制 `Cache-Control: no-store` / `Referrer-Policy: no-referrer`）提供受控访问，接收端页面 `/share/$token` 在浏览器本地解密并实时生成 TOTP 动态码，到期后自动清除内存凭据，管理员亦可随时立即撤销。
 常规备注未加密，后端继续对实名备注与手机提示拦截 15 位以上连续数字以防误填完整身份证或银行卡号，并严格禁止存储服务器 SSH 密码；安全中心网址仅允许无内嵌凭据的 HTTP/HTTPS 链接并在浏览器端打开。
 
 ## IP 与节点台账

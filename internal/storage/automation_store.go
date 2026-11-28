@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"os"
 	"strings"
@@ -15,18 +16,19 @@ import (
 const automationAAD = "automation:1"
 
 type AutomationConfig struct {
-	ExpiryLeadDays           int    `json:"expiryLeadDays"`
-	DailyDigestHour          int    `json:"dailyDigestHour"`
-	NotifyOnServerOffline    bool   `json:"notifyOnServerOffline"`
-	TrafficAlertThresholdPct int    `json:"trafficAlertThresholdPct"`
-	AutoAdvanceSubscriptions bool   `json:"autoAdvanceSubscriptions"`
-	AutoSyncEnabled          bool   `json:"autoSyncEnabled"`
-	AutoSyncIntervalHours    int    `json:"autoSyncIntervalHours"`
-	TelegramEnabled          bool   `json:"telegramEnabled"`
-	TelegramChatID           string `json:"telegramChatId"`
-	BarkEnabled              bool   `json:"barkEnabled"`
-	BarkServerURL            string `json:"barkServerUrl"`
-	WebhookEnabled           bool   `json:"webhookEnabled"`
+	ExpiryLeadDays           int     `json:"expiryLeadDays"`
+	DailyDigestHour          int     `json:"dailyDigestHour"`
+	NotifyOnServerOffline    bool    `json:"notifyOnServerOffline"`
+	TrafficAlertThresholdPct int     `json:"trafficAlertThresholdPct"`
+	LowBalanceThresholdUSD   float64 `json:"lowBalanceThresholdUsd"`
+	AutoAdvanceSubscriptions bool    `json:"autoAdvanceSubscriptions"`
+	AutoSyncEnabled          bool    `json:"autoSyncEnabled"`
+	AutoSyncIntervalHours    int     `json:"autoSyncIntervalHours"`
+	TelegramEnabled          bool    `json:"telegramEnabled"`
+	TelegramChatID           string  `json:"telegramChatId"`
+	BarkEnabled              bool    `json:"barkEnabled"`
+	BarkServerURL            string  `json:"barkServerUrl"`
+	WebhookEnabled           bool    `json:"webhookEnabled"`
 }
 
 type AutomationSecrets struct {
@@ -36,10 +38,11 @@ type AutomationSecrets struct {
 }
 
 type AutomationState struct {
-	LastDigestDate string            `json:"lastDigestDate"`
-	LastAutoSyncAt string            `json:"lastAutoSyncAt"`
-	OfflineAlerted map[string]string `json:"offlineAlerted,omitempty"`
-	TrafficAlerted map[string]string `json:"trafficAlerted,omitempty"`
+	LastDigestDate    string            `json:"lastDigestDate"`
+	LastAutoSyncAt    string            `json:"lastAutoSyncAt"`
+	OfflineAlerted    map[string]string `json:"offlineAlerted,omitempty"`
+	TrafficAlerted    map[string]string `json:"trafficAlerted,omitempty"`
+	LowBalanceAlerted map[string]string `json:"lowBalanceAlerted,omitempty"`
 }
 
 type AutomationRecord struct {
@@ -58,6 +61,7 @@ func DefaultAutomationConfig() AutomationConfig {
 		DailyDigestHour:          9,
 		NotifyOnServerOffline:    true,
 		TrafficAlertThresholdPct: 85,
+		LowBalanceThresholdUSD:   5,
 		AutoAdvanceSubscriptions: true,
 		AutoSyncEnabled:          true,
 		AutoSyncIntervalHours:    6,
@@ -79,6 +83,10 @@ func (c *AutomationConfig) NormalizeAndValidate(secrets AutomationSecrets) error
 	if c.TrafficAlertThresholdPct < 0 || c.TrafficAlertThresholdPct > 100 {
 		return errors.New("月流量告警阈值须为 0–100%")
 	}
+	if math.IsNaN(c.LowBalanceThresholdUSD) || math.IsInf(c.LowBalanceThresholdUSD, 0) || c.LowBalanceThresholdUSD < 0 || c.LowBalanceThresholdUSD > 100000 {
+		return errors.New("API 余额预警阈值须为 0–100000 USD")
+	}
+	c.LowBalanceThresholdUSD = math.Round(c.LowBalanceThresholdUSD*100) / 100
 	if c.AutoSyncIntervalHours < 1 || c.AutoSyncIntervalHours > 168 {
 		return errors.New("后台自动同步间隔须为 1–168 小时")
 	}
@@ -133,6 +141,9 @@ func (s *Store) GetAutomation(ctx context.Context) (AutomationRecord, error) {
 	}
 	if state.TrafficAlerted == nil {
 		state.TrafficAlerted = make(map[string]string)
+	}
+	if state.LowBalanceAlerted == nil {
+		state.LowBalanceAlerted = make(map[string]string)
 	}
 	return AutomationRecord{
 		Config:     cfg,

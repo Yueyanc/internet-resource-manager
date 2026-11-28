@@ -83,6 +83,7 @@ export const automationConfigSchema = z.object({
   dailyDigestHour: z.number().int(),
   notifyOnServerOffline: z.boolean(),
   trafficAlertThresholdPct: z.number().int(),
+  lowBalanceThresholdUsd: z.number().nonnegative().default(5),
   autoAdvanceSubscriptions: z.boolean(),
   autoSyncEnabled: z.boolean(),
   autoSyncIntervalHours: z.number().int(),
@@ -116,6 +117,7 @@ export const inspectionSummarySchema = z.object({
   expiringCount: z.number().int(),
   offlineServers: z.number().int(),
   trafficAlerts: z.number().int(),
+  lowBalanceAlerts: z.number().int().default(0),
   notificationsSent: z.array(z.string()),
   channelErrors: z.array(z.string()),
 });

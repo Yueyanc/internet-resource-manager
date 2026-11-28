@@ -19,19 +19,22 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { App, Button, Dropdown, Empty, Segmented, Skeleton, Tooltip } from 'antd';
 import dayjs from 'dayjs';
-import { ArrowDownWideNarrow, Eye, EyeOff, KeyRound, LayoutGrid, LockKeyhole, LockKeyholeOpen, Plus, Table2, X } from 'lucide-react';
+import { ArrowDownWideNarrow, Cloud, Eye, EyeOff, KeyRound, LayoutGrid, LockKeyhole, LockKeyholeOpen, Plus, Table2, X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 
 import { usePreferences } from '../../app/preferences-context';
 import { useWorkspace } from '../../layouts/workspace-context';
 import { errorMessage } from '../../shared/errors';
 import { QueryError } from '../../shared/feedback';
+import type { CloudSyncProviderKey } from '../integrations/provider-matching';
+import { ProviderSyncModal } from '../integrations/provider-sync-modal';
 import { AccountBreakdownCard } from './components/account-breakdown-card';
 import { AccountCard } from './components/account-card';
 import { AccountDetails } from './components/account-details';
 import { AccountFilters } from './components/account-filters';
 import { AccountHubsCard } from './components/account-hubs-card';
 import { AccountHygieneCard } from './components/account-hygiene-card';
+import { AccountShareModal } from './components/account-share-modal';
 import { AccountSummaryStrip } from './components/account-summary-strip';
 import { AccountTable } from './components/account-table';
 import { AccountWizardModal } from './components/account-wizard-modal';
@@ -69,7 +72,13 @@ export function AccountsPage() {
   const [masked, setMasked] = useState(false);
   const [hubFilterId, setHubFilterId] = useState<string>();
   const [editing, setEditing] = useState<Account>();
+  const [sharing, setSharing] = useState<Account>();
   const [detailId, setDetailId] = useState<string>();
+  const [syncModalState, setSyncModalState] = useState<{
+    open: boolean;
+    provider?: CloudSyncProviderKey;
+    accountId?: string;
+  }>({ open: false });
 
   const effectiveDetailId = detailId ?? routeSearch.detail;
   const closeDetail = () => {
@@ -198,6 +207,12 @@ export function AccountsPage() {
     }
     return map;
   }, [integrations.data]);
+
+  const accountSyncConnections = useMemo(
+    () => (integrations.data?.items ?? []).filter(c => c.stats.balanceKnown || c.stats.twoFactorVerified || Boolean(c.accountId)),
+    [integrations.data],
+  );
+  const accountSyncHasError = accountSyncConnections.some(c => c.status === 'error');
 
   const connOwnerById = useMemo(() => {
     const map = new Map<string, string>();
@@ -385,6 +400,17 @@ export function AccountsPage() {
             onRegion={setRegion}
           />
           <Button
+            className={`cf-sync-trigger-btn ${accountSyncConnections.length > 0 ? 'is-connected' : ''}`}
+            icon={<Cloud size={15} />}
+            onClick={() => setSyncModalState({ open: true })}
+            disabled={!available}
+          >
+            <span>{t('API 额度同步')}</span>
+            {accountSyncConnections.length > 0 && (
+              <span className={`cf-live-dot ${accountSyncHasError ? 'is-error' : ''}`} aria-hidden="true" />
+            )}
+          </Button>
+          <Button
             type="primary"
             className="new-resource-button"
             aria-label={t('新建账号')}
@@ -511,6 +537,7 @@ export function AccountsPage() {
                           loading={false}
                           onDetails={item => setDetailId(item.id)}
                           onEdit={item => setEditing(item)}
+                          onShare={item => setSharing(item)}
                           onCheckin={item => checkin.mutateAsync(item)}
                           onDelete={id => remove.mutateAsync(id)}
                           checkingId={checkin.isPending ? checkin.variables.id : undefined}
@@ -526,10 +553,13 @@ export function AccountsPage() {
                               linkedAssetsCount={linkedAssetsCountById.get(item.id) ?? 0}
                               allById={allById}
                               linkedSubscriptions={subsByAccountId.get(item.id)}
+                              linkedConnections={connsByAccountId.get(item.id)}
                               masked={masked}
                               onDetails={() => setDetailId(item.id)}
                               onSelectAccount={id => setDetailId(id)}
+                              onConnectQuota={provider => setSyncModalState({ open: true, provider, accountId: item.id })}
                               onEdit={() => setEditing(item)}
+                              onShare={() => setSharing(item)}
                               onCheckin={() => checkin.mutateAsync(item)}
                               onDelete={() => remove.mutateAsync(item.id)}
                               checkingIn={checkin.isPending && checkin.variables.id === item.id}
@@ -571,8 +601,13 @@ export function AccountsPage() {
             setEditing(detail);
             closeDetail();
           }}
+          onShare={() => {
+            setSharing(detail);
+            closeDetail();
+          }}
           onSelectAccount={id => setDetailId(id)}
           onOpenCloudSettings={() => openSettings('integrations')}
+          onConnectQuota={provider => setSyncModalState({ open: true, provider, accountId: detail.id })}
           onCheckin={() => checkin.mutateAsync(detail)}
           checkingIn={checkin.isPending}
         />
@@ -587,6 +622,24 @@ export function AccountsPage() {
           onClose={() => setEditing(undefined)}
         />
       )}
+
+      {sharing && (
+        <AccountShareModal
+          key={sharing.id}
+          open
+          account={sharing}
+          onClose={() => setSharing(undefined)}
+        />
+      )}
+
+      <ProviderSyncModal
+        open={syncModalState.open}
+        onClose={() => setSyncModalState({ open: false })}
+        scope="accounts"
+        initialProvider={syncModalState.provider}
+        initialAccountId={syncModalState.accountId}
+        accounts={items}
+      />
     </>
   );
 }

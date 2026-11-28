@@ -596,3 +596,566 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+// ============================================================================
+// 4. Dynadot API v3 (list_domain + get_account_info)
+// ============================================================================
+
+type DynadotAdapter struct {
+	BaseURL    string
+	HTTPClient *http.Client
+}
+
+func (a *DynadotAdapter) ProviderKey() string { return "dynadot" }
+
+func (a *DynadotAdapter) baseURL() string {
+	if strings.TrimSpace(a.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+	}
+	return "https://api.dynadot.com/api3.json"
+}
+
+func (a *DynadotAdapter) client() *http.Client {
+	if a.HTTPClient != nil {
+		return a.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (a *DynadotAdapter) ValidateCredentials(creds Credentials) (Credentials, string, error) {
+	key := creds.Get("apiKey")
+	if len(key) < 8 || strings.ContainsAny(key, " \t\r\n") {
+		return nil, "", ErrInvalidCredentials
+	}
+	return Credentials{"apiKey": key}, MaskSecret(key), nil
+}
+
+func parseDynadotEpochOrDate(v any) string {
+	switch val := v.(type) {
+	case float64:
+		n := int64(val)
+		if n > 1e11 {
+			return time.UnixMilli(n).UTC().Format("2006-01-02")
+		}
+		if n > 0 {
+			return time.Unix(n, 0).UTC().Format("2006-01-02")
+		}
+	case string:
+		s := strings.TrimSpace(val)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+			if n > 1e11 {
+				return time.UnixMilli(n).UTC().Format("2006-01-02")
+			}
+			return time.Unix(n, 0).UTC().Format("2006-01-02")
+		}
+		return parseFlexibleDate(s)
+	}
+	return ""
+}
+
+func (a *DynadotAdapter) Fetch(ctx context.Context, creds Credentials) (UnifiedSnapshot, error) {
+	clean, _, err := a.ValidateCredentials(creds)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	key := clean.Get("apiKey")
+
+	q := url.Values{}
+	q.Set("key", key)
+	q.Set("command", "list_domain")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL()+"?"+q.Encode(), nil)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := a.client().Do(req)
+	if err != nil {
+		return UnifiedSnapshot{}, fmt.Errorf("%w: %v", ErrUpstreamUnavail, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := readBoundedBody(resp.Body, 8<<20)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+	if resp.StatusCode >= 400 {
+		return UnifiedSnapshot{}, fmt.Errorf("Dynadot API 返回状态 %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		Response *struct {
+			ResponseCode any    `json:"ResponseCode"`
+			Error        string `json:"Error"`
+		} `json:"Response"`
+		ListDomainInfoResponse *struct {
+			ResponseCode any    `json:"ResponseCode"`
+			Status       string `json:"Status"`
+			Error        string `json:"Error"`
+			MainDomains  []struct {
+				Name               string `json:"Name"`
+				Expiration         any    `json:"Expiration"`
+				Locked             string `json:"Locked"`
+				Privacy            string `json:"Privacy"`
+				RenewOption        string `json:"RenewOption"`
+				NameServerSettings struct {
+					Type        string `json:"Type"`
+					NameServers []struct {
+						ServerName string `json:"ServerName"`
+					} `json:"NameServers"`
+				} `json:"NameServerSettings"`
+			} `json:"MainDomains"`
+		} `json:"ListDomainInfoResponse"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return UnifiedSnapshot{}, fmt.Errorf("Dynadot JSON 解析失败: %w", err)
+	}
+
+	if payload.Response != nil {
+		codeFloat, _ := parseFlexibleFloat(payload.Response.ResponseCode)
+		if codeFloat != 0 || payload.Response.Error != "" {
+			lowerErr := strings.ToLower(payload.Response.Error)
+			if strings.Contains(lowerErr, "key") || strings.Contains(lowerErr, "invalid") || strings.Contains(lowerErr, "ip") {
+				if strings.Contains(lowerErr, "ip") {
+					return UnifiedSnapshot{}, fmt.Errorf("Dynadot 拒绝当前服务器 IP 访问，请在 Dynadot API 设置中放行或关闭 IP 限制: %s", payload.Response.Error)
+				}
+				return UnifiedSnapshot{}, ErrInvalidCredentials
+			}
+			return UnifiedSnapshot{}, fmt.Errorf("Dynadot 返回错误: %s", payload.Response.Error)
+		}
+	}
+	if payload.ListDomainInfoResponse == nil {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+	if codeFloat, ok := parseFlexibleFloat(payload.ListDomainInfoResponse.ResponseCode); ok && codeFloat != 0 {
+		lowerErr := strings.ToLower(payload.ListDomainInfoResponse.Error)
+		if strings.Contains(lowerErr, "key") || strings.Contains(lowerErr, "invalid") {
+			return UnifiedSnapshot{}, ErrInvalidCredentials
+		}
+		return UnifiedSnapshot{}, fmt.Errorf("Dynadot 域名查询错误: %s", payload.ListDomainInfoResponse.Error)
+	}
+
+	snap := UnifiedSnapshot{
+		Provider:  "dynadot",
+		Scopes:    []string{"list_domain"},
+		Registrar: make(map[string]RegistrarDomainInfo),
+	}
+
+	for _, d := range payload.ListDomainInfoResponse.MainDomains {
+		name := strings.ToLower(strings.TrimSpace(d.Name))
+		if name == "" {
+			continue
+		}
+		exp := parseDynadotEpochOrDate(d.Expiration)
+		lowerRenew := strings.ToLower(strings.TrimSpace(d.RenewOption))
+		lowerPriv := strings.ToLower(strings.TrimSpace(d.Privacy))
+		snap.Registrar[name] = RegistrarDomainInfo{
+			Name:      name,
+			ExpiresAt: exp,
+			AutoRenew: strings.Contains(lowerRenew, "auto"),
+			Privacy:   lowerPriv != "" && lowerPriv != "none" && lowerPriv != "no",
+			Locked:    strings.EqualFold(strings.TrimSpace(d.Locked), "yes"),
+		}
+
+		var nsList []string
+		for _, ns := range d.NameServerSettings.NameServers {
+			if s := strings.TrimSpace(ns.ServerName); s != "" {
+				nsList = append(nsList, strings.ToLower(s))
+			}
+		}
+		isDynadotDNS := strings.Contains(strings.ToLower(d.NameServerSettings.Type), "dynadot dns")
+		dnsProv := ""
+		if isDynadotDNS {
+			dnsProv = "Dynadot DNS"
+		}
+		snap.Zones = append(snap.Zones, ZoneSnapshot{
+			ZoneID:           "dynadot:" + name,
+			Name:             name,
+			Status:           "active",
+			NameServers:      nsList,
+			DNSProviderName:  dnsProv,
+			ConsoleURL:       "https://www.dynadot.com/account/domain/name/server.html",
+			DefaultPresetKey: "dynadot",
+			RegistrarOnly:    !isDynadotDNS,
+		})
+	}
+
+	// Optional account balance / info lookup
+	aq := url.Values{}
+	aq.Set("key", key)
+	aq.Set("command", "account_info")
+	if aReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL()+"?"+aq.Encode(), nil); rErr == nil {
+		if aResp, dErr := a.client().Do(aReq); dErr == nil {
+			aBody, _ := readBoundedBody(aResp.Body, 1<<20)
+			_ = aResp.Body.Close()
+			var acct struct {
+				AccountInfoResponse *struct {
+					AccountInfo *struct {
+						Username       string `json:"Username"`
+						AccountBalance string `json:"AccountBalance"`
+					} `json:"AccountInfo"`
+				} `json:"AccountInfoResponse"`
+			}
+			if json.Unmarshal(aBody, &acct) == nil && acct.AccountInfoResponse != nil && acct.AccountInfoResponse.AccountInfo != nil {
+				u := strings.TrimSpace(acct.AccountInfoResponse.AccountInfo.Username)
+				if u != "" {
+					snap.AccountNames = []string{u}
+				}
+				if bal, ok := parseFlexibleFloat(acct.AccountInfoResponse.AccountInfo.AccountBalance); ok && bal > 0 {
+					snap.Quota = &QuotaSnapshot{
+						Balance:      roundMoney(bal),
+						BalanceKnown: true,
+						Unit:         "USD",
+					}
+				}
+			}
+		}
+	}
+
+	return snap, nil
+}
+
+// ============================================================================
+// 5. NameSilo API v1 (listDomains + getDomainInfo + dnsListRecords + Balance)
+// ============================================================================
+
+type NameSiloAdapter struct {
+	BaseURL    string
+	HTTPClient *http.Client
+}
+
+func (a *NameSiloAdapter) ProviderKey() string { return "namesilo" }
+
+func (a *NameSiloAdapter) baseURL() string {
+	if strings.TrimSpace(a.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+	}
+	return "https://www.namesilo.com/api"
+}
+
+func (a *NameSiloAdapter) client() *http.Client {
+	if a.HTTPClient != nil {
+		return a.HTTPClient
+	}
+	return http.DefaultClient
+}
+
+func (a *NameSiloAdapter) ValidateCredentials(creds Credentials) (Credentials, string, error) {
+	key := creds.Get("apiKey")
+	if len(key) < 8 || strings.ContainsAny(key, " \t\r\n") {
+		return nil, "", ErrInvalidCredentials
+	}
+	return Credentials{"apiKey": key}, MaskSecret(key), nil
+}
+
+func (a *NameSiloAdapter) callOp(ctx context.Context, key, op string, params map[string]string, out any) error {
+	q := url.Values{}
+	q.Set("version", "1")
+	q.Set("type", "json")
+	q.Set("key", key)
+	for k, v := range params {
+		q.Set(k, v)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL()+"/"+op+"?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := a.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUpstreamUnavail, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := readBoundedBody(resp.Body, 8<<20)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrInvalidCredentials
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("NameSilo API (%s) 返回状态 %d", op, resp.StatusCode)
+	}
+	return json.Unmarshal(body, out)
+}
+
+func extractNameSiloDomains(raw any) []string {
+	var out []string
+	addStr := func(v any) {
+		switch s := v.(type) {
+		case string:
+			clean := strings.ToLower(strings.TrimSpace(s))
+			if clean != "" && strings.Contains(clean, ".") {
+				out = append(out, clean)
+			}
+		case map[string]any:
+			if d, ok := s["domain"].(string); ok {
+				clean := strings.ToLower(strings.TrimSpace(d))
+				if clean != "" && strings.Contains(clean, ".") {
+					out = append(out, clean)
+				}
+			} else if d, ok := s["#text"].(string); ok {
+				clean := strings.ToLower(strings.TrimSpace(d))
+				if clean != "" && strings.Contains(clean, ".") {
+					out = append(out, clean)
+				}
+			}
+		}
+	}
+
+	switch val := raw.(type) {
+	case []any:
+		for _, item := range val {
+			addStr(item)
+		}
+	case map[string]any:
+		if inner, ok := val["domain"]; ok {
+			switch list := inner.(type) {
+			case []any:
+				for _, item := range list {
+					addStr(item)
+				}
+			default:
+				addStr(list)
+			}
+		}
+	case string:
+		addStr(val)
+	}
+	return out
+}
+
+func extractNameSiloStrings(raw any, subKey string) []string {
+	var out []string
+	push := func(v any) {
+		switch s := v.(type) {
+		case string:
+			if c := strings.ToLower(strings.TrimSpace(s)); c != "" {
+				out = append(out, c)
+			}
+		case map[string]any:
+			if txt, ok := s["#text"].(string); ok && strings.TrimSpace(txt) != "" {
+				out = append(out, strings.ToLower(strings.TrimSpace(txt)))
+			} else if txt, ok := s[subKey].(string); ok && strings.TrimSpace(txt) != "" {
+				out = append(out, strings.ToLower(strings.TrimSpace(txt)))
+			}
+		}
+	}
+	switch val := raw.(type) {
+	case []any:
+		for _, item := range val {
+			push(item)
+		}
+	case map[string]any:
+		if inner, ok := val[subKey]; ok {
+			if arr, isArr := inner.([]any); isArr {
+				for _, item := range arr {
+					push(item)
+				}
+			} else {
+				push(inner)
+			}
+		}
+	case string:
+		push(val)
+	}
+	return out
+}
+
+func nameSiloReplyCheck(code any, detail string) error {
+	c, ok := parseFlexibleFloat(code)
+	if !ok || c == 300 {
+		return nil
+	}
+	if c == 109 || c == 110 || c == 112 || c == 113 {
+		if c == 113 {
+			return fmt.Errorf("NameSilo API 拒绝当前 IP 访问: %s", detail)
+		}
+		return ErrInvalidCredentials
+	}
+	return fmt.Errorf("NameSilo API 返回代码 %.0f: %s", c, detail)
+}
+
+func (a *NameSiloAdapter) Fetch(ctx context.Context, creds Credentials) (UnifiedSnapshot, error) {
+	clean, _, err := a.ValidateCredentials(creds)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	key := clean.Get("apiKey")
+
+	var listEnv struct {
+		Reply struct {
+			Code    any    `json:"code"`
+			Detail  string `json:"detail"`
+			Domains any    `json:"domains"`
+		} `json:"reply"`
+	}
+	if err := a.callOp(ctx, key, "listDomains", nil, &listEnv); err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	if err := nameSiloReplyCheck(listEnv.Reply.Code, listEnv.Reply.Detail); err != nil {
+		return UnifiedSnapshot{}, err
+	}
+
+	snap := UnifiedSnapshot{
+		Provider:  "namesilo",
+		Scopes:    []string{"listDomains", "getDomainInfo"},
+		Registrar: make(map[string]RegistrarDomainInfo),
+	}
+
+	var balEnv struct {
+		Reply struct {
+			Code    any `json:"code"`
+			Balance any `json:"balance"`
+		} `json:"reply"`
+	}
+	if bErr := a.callOp(ctx, key, "getAccountBalance", nil, &balEnv); bErr == nil {
+		if c, ok := parseFlexibleFloat(balEnv.Reply.Code); ok && c == 300 {
+			if bal, bOK := parseFlexibleFloat(balEnv.Reply.Balance); bOK {
+				snap.Scopes = append(snap.Scopes, "getAccountBalance")
+				snap.Quota = &QuotaSnapshot{
+					Balance:      roundMoney(bal),
+					BalanceKnown: true,
+					Unit:         "USD",
+				}
+				snap.AccountHint = &SyncedAccountHint{
+					PresetKey:   "namesilo",
+					Platform:    "NameSilo",
+					Category:    "dev_cloud",
+					Ecosystem:   "overseas",
+					Region:      "US",
+					SecurityURL: "https://www.namesilo.com/account_api.php",
+				}
+			}
+		}
+	}
+
+	domains := extractNameSiloDomains(listEnv.Reply.Domains)
+	yesFlag := func(v any) bool {
+		switch val := v.(type) {
+		case bool:
+			return val
+		case float64:
+			return val != 0
+		case string:
+			s := strings.ToLower(strings.TrimSpace(val))
+			return s == "yes" || s == "1" || s == "true"
+		default:
+			return false
+		}
+	}
+
+	for idx, name := range domains {
+		var nsList []string
+		regOnly := true
+		dnsProv := ""
+
+		if idx < 40 {
+			var infoEnv struct {
+				Reply struct {
+					Code        any    `json:"code"`
+					Expires     string `json:"expires"`
+					Status      string `json:"status"`
+					Locked      any    `json:"locked"`
+					Private     any    `json:"private"`
+					AutoRenew   any    `json:"auto_renew"`
+					Nameservers any    `json:"nameservers"`
+				} `json:"reply"`
+			}
+			if iErr := a.callOp(ctx, key, "getDomainInfo", map[string]string{"domain": name}, &infoEnv); iErr == nil {
+				if c, ok := parseFlexibleFloat(infoEnv.Reply.Code); ok && c == 300 {
+					snap.Registrar[name] = RegistrarDomainInfo{
+						Name:      name,
+						ExpiresAt: parseFlexibleDate(infoEnv.Reply.Expires),
+						AutoRenew: yesFlag(infoEnv.Reply.AutoRenew),
+						Privacy:   yesFlag(infoEnv.Reply.Private),
+						Locked:    yesFlag(infoEnv.Reply.Locked),
+					}
+					nsList = extractNameSiloStrings(infoEnv.Reply.Nameservers, "nameserver")
+				}
+			}
+		}
+
+		usesNameSiloDNS := false
+		for _, ns := range nsList {
+			if strings.Contains(ns, "dnsowl.com") || strings.Contains(ns, "namesilo.com") {
+				usesNameSiloDNS = true
+				break
+			}
+		}
+
+		var recs []SyncedDNSRecord
+		if usesNameSiloDNS && idx < 30 {
+			var dnsEnv struct {
+				Reply struct {
+					Code           any `json:"code"`
+					ResourceRecord any `json:"resource_record"`
+				} `json:"reply"`
+			}
+			if dErr := a.callOp(ctx, key, "dnsListRecords", map[string]string{"domain": name}, &dnsEnv); dErr == nil {
+				if c, ok := parseFlexibleFloat(dnsEnv.Reply.Code); ok && c == 300 {
+					var rawRecs []map[string]any
+					switch rr := dnsEnv.Reply.ResourceRecord.(type) {
+					case []any:
+						for _, item := range rr {
+							if m, ok := item.(map[string]any); ok {
+								rawRecs = append(rawRecs, m)
+							}
+						}
+					case map[string]any:
+						rawRecs = append(rawRecs, rr)
+					}
+					for _, m := range rawRecs {
+						rType, _ := m["type"].(string)
+						if rType == "" || rType == "NS" || rType == "SOA" {
+							continue
+						}
+						rID, _ := m["record_id"].(string)
+						host, _ := m["host"].(string)
+						val, _ := m["value"].(string)
+						ttlF, _ := parseFlexibleFloat(m["ttl"])
+						fqdn := strings.TrimSpace(host)
+						if fqdn == "" || fqdn == "@" {
+							fqdn = name
+						} else if !strings.HasSuffix(strings.ToLower(fqdn), "."+name) && !strings.EqualFold(fqdn, name) {
+							fqdn = fqdn + "." + name
+						}
+						recs = append(recs, SyncedDNSRecord{
+							ID:      rID,
+							Type:    rType,
+							Name:    fqdn,
+							Content: strings.Trim(val, "."),
+							TTL:     int(ttlF),
+						})
+					}
+				}
+			}
+		}
+
+		if usesNameSiloDNS || len(recs) > 0 {
+			regOnly = false
+			dnsProv = "NameSilo DNS"
+		}
+
+		snap.Zones = append(snap.Zones, ZoneSnapshot{
+			ZoneID:           "namesilo:" + name,
+			Name:             name,
+			Status:           "active",
+			NameServers:      nsList,
+			DNSProviderName:  dnsProv,
+			ConsoleURL:       "https://www.namesilo.com/account_domains.php",
+			DefaultPresetKey: "namesilo",
+			Records:          recs,
+			RegistrarOnly:    regOnly,
+		})
+	}
+
+	return snap, nil
+}

@@ -5,6 +5,7 @@ import { AuthPage } from './features/auth/auth-page';
 import { NotFound } from './shared/not-found';
 
 const WorkspaceLayout = lazyRouteComponent(() => import('./layouts/workspace-layout'), 'WorkspaceLayout');
+const ShareViewPage = lazyRouteComponent(() => import('./features/accounts/share-view-page'), 'ShareViewPage');
 const AccountsPage = lazyRouteComponent(() => import('./features/accounts/accounts-page'), 'AccountsPage');
 const DomainsPage = lazyRouteComponent(() => import('./features/domains/domains-page'), 'DomainsPage');
 const IpsPage = lazyRouteComponent(() => import('./features/ips/ips-page'), 'IpsPage');
@@ -15,6 +16,7 @@ const SubscriptionsPage = lazyRouteComponent(() => import('./features/subscripti
 const rootRoute = createRootRoute({ component: Outlet, notFoundComponent: NotFound });
 const setupRoute = createRoute({ getParentRoute: () => rootRoute, path: '/setup', component: () => <AuthPage mode="setup" /> });
 const loginRoute = createRoute({ getParentRoute: () => rootRoute, path: '/login', component: () => <AuthPage mode="login" /> });
+const shareRoute = createRoute({ getParentRoute: () => rootRoute, path: '/share/$token', component: ShareViewPage });
 const protectedRoute = createRoute({ getParentRoute: () => rootRoute, id: 'protected', component: AuthGuard });
 const detailSearchValidator = (search: Record<string, unknown>): { detail?: string } => ({
   detail: typeof search.detail === 'string' && search.detail ? search.detail : undefined,
@@ -29,7 +31,7 @@ const serversRoute = createRoute({ getParentRoute: () => workspaceRoute, path: '
 const serverDetailRoute = createRoute({ getParentRoute: () => workspaceRoute, path: '/servers/$serverId', component: ServerDetailPage });
 const subscriptionsRoute = createRoute({ getParentRoute: () => workspaceRoute, path: '/subscriptions', validateSearch: detailSearchValidator, component: SubscriptionsPage });
 
-export const router = createRouter({ routeTree: rootRoute.addChildren([setupRoute, loginRoute, protectedRoute.addChildren([workspaceRoute.addChildren([indexRoute, accountsRoute, domainsRoute, ipsRoute, serversRoute, serverDetailRoute, subscriptionsRoute])])]) });
+export const router = createRouter({ routeTree: rootRoute.addChildren([setupRoute, loginRoute, shareRoute, protectedRoute.addChildren([workspaceRoute.addChildren([indexRoute, accountsRoute, domainsRoute, ipsRoute, serversRoute, serverDetailRoute, subscriptionsRoute])])]) });
 
 declare module '@tanstack/react-router' {
   interface Register { router: typeof router }

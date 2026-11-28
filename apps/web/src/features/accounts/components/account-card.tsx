@@ -1,4 +1,4 @@
-import type { Account, Subscription } from '@irm/api-client';
+import type { Account, ProviderConnection, Subscription } from '@irm/api-client';
 import { App, Button, Card, Dropdown, Tooltip } from 'antd';
 import dayjs from 'dayjs';
 import {
@@ -8,19 +8,28 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  Cloud,
   Copy,
   Eye,
   KeyRound,
   Link2,
   MoreHorizontal,
   Pencil,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Wallet,
 } from 'lucide-react';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 import { usePreferences } from '../../../app/preferences-context';
+import {
+  type CloudSyncProviderKey,
+  evaluateQuotaSeverity,
+  formatQuotaAmount,
+  resolveAccountSyncProvider,
+} from '../../integrations/provider-matching';
 import {
   accountCategoryMeta,
   accountDisplayTitle,
@@ -40,10 +49,13 @@ export function AccountCard({
   linkedAssetsCount = 0,
   allById,
   linkedSubscriptions = [],
+  linkedConnections = [],
   masked,
   onDetails,
   onSelectAccount,
+  onConnectQuota,
   onEdit,
+  onShare,
   onCheckin,
   onDelete,
   checkingIn,
@@ -53,10 +65,13 @@ export function AccountCard({
   linkedAssetsCount?: number;
   allById?: Map<string, Account>;
   linkedSubscriptions?: Subscription[];
+  linkedConnections?: ProviderConnection[];
   masked: boolean;
   onDetails: () => void;
   onSelectAccount?: (accountId: string) => void;
+  onConnectQuota?: (provider: CloudSyncProviderKey) => void;
   onEdit: () => void;
+  onShare?: () => void;
   onCheckin: () => Promise<unknown>;
   onDelete: () => Promise<unknown>;
   checkingIn: boolean;
@@ -66,6 +81,9 @@ export function AccountCard({
   const vault = useVault();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const timerRef = useRef<number | undefined>(undefined);
+
+  const syncProvider = resolveAccountSyncProvider(value);
+  const quotaConn = linkedConnections.find(c => c.stats.balanceKnown) ?? linkedConnections[0];
 
   useEffect(() => () => {
     if (timerRef.current !== undefined) {
@@ -262,6 +280,62 @@ export function AccountCard({
 
   // Build Row 3 Footer Meta & Micro-Copy Chips
   const footerNodes: { key: string; node: ReactNode }[] = [];
+
+  if (quotaConn?.stats.balanceKnown) {
+    const severity = evaluateQuotaSeverity(quotaConn.stats);
+    const pillTone = severity === 'danger' ? 'is-danger' : severity === 'warn' ? 'is-warn' : 'is-safe';
+    const amountText = formatQuotaAmount(quotaConn.stats.quotaBalance, quotaConn.stats.quotaUnit);
+    const syncTip = quotaConn.lastSyncedAt
+      ? `${t('上次同步：{time}', { time: dayjs(quotaConn.lastSyncedAt).format('MM-DD HH:mm') })}${quotaConn.stats.quotaUsedMonth > 0 ? ` · ${t('已用 {amount}', { amount: formatQuotaAmount(quotaConn.stats.quotaUsedMonth, quotaConn.stats.quotaUnit) })}` : ''}`
+      : undefined;
+    footerNodes.push({
+      key: 'quota-balance',
+      node: (
+        <Tooltip title={syncTip}>
+          <button
+            type="button"
+            className={`account-meta-pill ${pillTone} cursor-pointer`}
+            onClick={onDetails}
+          >
+            <Wallet size={11.5} />
+            <span>{t('余额 {amount}', { amount: amountText })}</span>
+          </button>
+        </Tooltip>
+      ),
+    });
+  }
+  else if (quotaConn && quotaConn.status === 'error') {
+    footerNodes.push({
+      key: 'quota-error',
+      node: (
+        <Tooltip title={quotaConn.lastError || t('同步异常')}>
+          <button
+            type="button"
+            className="account-meta-pill is-danger cursor-pointer"
+            onClick={onDetails}
+          >
+            <ShieldAlert size={11.5} />
+            <span>{t('同步异常')}</span>
+          </button>
+        </Tooltip>
+      ),
+    });
+  }
+  else if (!value.archived && !quotaConn && syncProvider && onConnectQuota && value.category === 'api_platform') {
+    footerNodes.push({
+      key: 'connect-quota',
+      node: (
+        <button
+          type="button"
+          className="account-meta-chip is-interactive"
+          onClick={() => onConnectQuota(syncProvider)}
+        >
+          <Cloud size={11.5} />
+          <span>{t('接入余额监控')}</span>
+        </button>
+      ),
+    });
+  }
 
   if (value.uid && !uidInRow2) {
     footerNodes.push({
@@ -524,6 +598,16 @@ export function AccountCard({
             items: [
               { key: 'details', label: t('查看详情'), icon: <Eye size={14} /> },
               { key: 'edit', label: t('编辑账号'), icon: <Pencil size={14} /> },
+              ...(onShare && !value.archived
+                ? [{ key: 'share', label: t('分享账号'), icon: <Share2 size={14} /> }]
+                : []),
+              ...(syncProvider && onConnectQuota && !value.archived
+                ? [{
+                    key: 'connect_quota',
+                    label: t(quotaConn ? '管理 API 同步连接' : '接入余额监控'),
+                    icon: <Cloud size={14} />,
+                  }]
+                : []),
               ...(hasPassword ? [{ key: 'copy_pwd', label: t('复制密码'), icon: <KeyRound size={14} /> }] : []),
               ...(value.keepaliveCycle !== 'none'
                 ? [{
@@ -545,6 +629,8 @@ export function AccountCard({
             onClick: ({ key }) => {
               if (key === 'details') onDetails();
               if (key === 'edit') onEdit();
+              if (key === 'share') onShare?.();
+              if (key === 'connect_quota' && syncProvider && onConnectQuota) onConnectQuota(syncProvider);
               if (key === 'copy_pwd') void handleCopyPassword();
               if (key === 'checkin') confirmCheckin();
               if (key === 'delete') {

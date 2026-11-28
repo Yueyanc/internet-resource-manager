@@ -11,7 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Yueyanc/internet-resource-manager/internal/account"
 	"github.com/Yueyanc/internet-resource-manager/internal/cloudsync"
 	"github.com/Yueyanc/internet-resource-manager/internal/domainname"
 	"github.com/Yueyanc/internet-resource-manager/internal/ipaddr"
@@ -19,19 +21,32 @@ import (
 )
 
 type SyncStats struct {
-	ZonesTotal       int `json:"zonesTotal"`
-	DomainsImported  int `json:"domainsImported"`
-	DomainsUpdated   int `json:"domainsUpdated"`
-	RecordsSynced    int `json:"recordsSynced"`
-	ServersImported  int `json:"serversImported"`
-	ServersUpdated   int `json:"serversUpdated"`
-	IPsImported      int `json:"ipsImported"`
-	IPsUpdated       int `json:"ipsUpdated"`
-	ServerLinksAdded int `json:"serverLinksAdded"`
-	IPLinksAdded     int `json:"ipLinksAdded"`
-	TunnelsTotal     int `json:"tunnelsTotal"`
-	TunnelsHealthy   int `json:"tunnelsHealthy"`
-	PagesTotal       int `json:"pagesTotal"`
+	ZonesTotal        int     `json:"zonesTotal"`
+	DomainsImported   int     `json:"domainsImported"`
+	DomainsUpdated    int     `json:"domainsUpdated"`
+	RecordsSynced     int     `json:"recordsSynced"`
+	ServersImported   int     `json:"serversImported"`
+	ServersUpdated    int     `json:"serversUpdated"`
+	IPsImported       int     `json:"ipsImported"`
+	IPsUpdated        int     `json:"ipsUpdated"`
+	AccountsImported  int     `json:"accountsImported"`
+	AccountsUpdated   int     `json:"accountsUpdated"`
+	ServerLinksAdded  int     `json:"serverLinksAdded"`
+	IPLinksAdded      int     `json:"ipLinksAdded"`
+	TunnelsTotal      int     `json:"tunnelsTotal"`
+	TunnelsHealthy    int     `json:"tunnelsHealthy"`
+	PagesTotal        int     `json:"pagesTotal"`
+	QuotaTracked      bool    `json:"quotaTracked"`
+	BalanceKnown      bool    `json:"balanceKnown"`
+	QuotaBalance      float64 `json:"quotaBalance"`
+	QuotaUnit         string  `json:"quotaUnit"`
+	QuotaUsedToday    float64 `json:"quotaUsedToday"`
+	QuotaUsedMonth    float64 `json:"quotaUsedMonth"`
+	QuotaLimit        float64 `json:"quotaLimit"`
+	QuotaFreeCredit   float64 `json:"quotaFreeCredit"`
+	AccountDisabled   bool    `json:"accountDisabled"`
+	KeyExpiresAt      string  `json:"keyExpiresAt"`
+	TwoFactorVerified bool    `json:"twoFactorVerified"`
 }
 
 func (s *Store) ListProviderConnections(ctx context.Context) ([]queries.ProviderConnection, error) {
@@ -188,6 +203,10 @@ func providerRegistrarDisplayName(provider string) string {
 		return "Porkbun"
 	case "spaceship":
 		return "Spaceship"
+	case "dynadot":
+		return "Dynadot"
+	case "namesilo":
+		return "NameSilo"
 	case "aliyun":
 		return "阿里云 (万网)"
 	case "tencent":
@@ -196,6 +215,10 @@ func providerRegistrarDisplayName(provider string) string {
 		return "Vercel"
 	case "digitalocean":
 		return "DigitalOcean"
+	case "vultr":
+		return "Vultr"
+	case "linode":
+		return "Linode"
 	default:
 		return provider
 	}
@@ -209,6 +232,10 @@ func providerDefaultPresetKey(provider string) string {
 		return "porkbun"
 	case "spaceship":
 		return "spaceship"
+	case "dynadot":
+		return "dynadot"
+	case "namesilo":
+		return "namesilo"
 	case "aliyun":
 		return "aliyun_wanwang"
 	case "tencent":
@@ -407,6 +434,244 @@ func (s *Store) ReconcileUnifiedSnapshot(
 		}
 	}
 
+	if snap.Quota != nil {
+		stats.QuotaTracked = true
+		stats.BalanceKnown = snap.Quota.BalanceKnown
+		stats.QuotaBalance = snap.Quota.Balance
+		stats.QuotaUnit = snap.Quota.Unit
+		stats.QuotaUsedToday = snap.Quota.UsedToday
+		stats.QuotaUsedMonth = snap.Quota.UsedMonth
+		stats.QuotaLimit = snap.Quota.Limit
+		stats.QuotaFreeCredit = snap.Quota.FreeCredit
+		stats.AccountDisabled = snap.Quota.AccountDisabled
+		stats.KeyExpiresAt = snap.Quota.KeyExpiresAt
+		if snap.Quota.TwoFactorEnabled != nil && *snap.Quota.TwoFactorEnabled {
+			stats.TwoFactorVerified = true
+		}
+	}
+
+	// =========================================================================
+	// Phase 0: Reconcile Linked / Auto-Matched Account & Posture
+	// =========================================================================
+	if snap.AccountHint != nil || (conn.AccountID.Valid && conn.AccountID.String != "") {
+		acctRows, aErr := qtx.ListAccounts(ctx)
+		if aErr != nil {
+			return conn, SyncStats{}, aErr
+		}
+
+		var targetAcct *queries.Account
+		if conn.AccountID.Valid && conn.AccountID.String != "" {
+			for i := range acctRows {
+				if acctRows[i].ID == conn.AccountID.String {
+					targetAcct = &acctRows[i]
+					break
+				}
+			}
+		}
+
+		if targetAcct == nil && snap.AccountHint != nil {
+			hint := snap.AccountHint
+			cleanIdent := strings.ToLower(strings.TrimSpace(hint.Identifier))
+			cleanPlat := strings.ToLower(strings.TrimSpace(hint.Platform))
+			cleanSecURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(hint.SecurityURL)), "/")
+
+			// 1. Exact match by PresetKey + Identifier or Platform + Identifier
+			if cleanIdent != "" {
+				for i := range acctRows {
+					a := &acctRows[i]
+					if a.Archived != 0 {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(a.Identifier), cleanIdent) &&
+						((hint.PresetKey != "" && a.PresetKey == hint.PresetKey) || (cleanPlat != "" && strings.EqualFold(strings.TrimSpace(a.Platform), cleanPlat))) {
+						targetAcct = a
+						break
+					}
+				}
+			}
+
+			// 2. For New API relays, match by SecurityURL host before falling back
+			if targetAcct == nil && provider == "new_api" && cleanSecURL != "" {
+				var urlMatches []*queries.Account
+				for i := range acctRows {
+					a := &acctRows[i]
+					if a.Archived == 0 && strings.TrimRight(strings.ToLower(strings.TrimSpace(a.SecurityUrl)), "/") == cleanSecURL {
+						urlMatches = append(urlMatches, a)
+					}
+				}
+				if len(urlMatches) == 1 {
+					targetAcct = urlMatches[0]
+				}
+			}
+
+			// 3. Sole active account with the same PresetKey (skip for generic multi-instance new_api unless URL matched)
+			if targetAcct == nil && hint.PresetKey != "" && provider != "new_api" {
+				var presetMatches []*queries.Account
+				for i := range acctRows {
+					a := &acctRows[i]
+					if a.Archived == 0 && a.PresetKey == hint.PresetKey {
+						presetMatches = append(presetMatches, a)
+					}
+				}
+				if len(presetMatches) == 1 {
+					targetAcct = presetMatches[0]
+				}
+			}
+
+			if targetAcct != nil {
+				conn.AccountID = nullString(targetAcct.ID)
+				if _, uErr := tx.ExecContext(ctx, "UPDATE provider_connections SET account_id = ? WHERE id = ?", targetAcct.ID, conn.ID); uErr != nil {
+					return conn, SyncStats{}, uErr
+				}
+			} else if strings.TrimSpace(hint.Platform) != "" {
+				// Auto-import a new Account card so quota/balance is visible on the Accounts page
+				cat := strings.TrimSpace(hint.Category)
+				if !slices.Contains(account.Categories, cat) {
+					cat = "api_platform"
+				}
+				eco := strings.TrimSpace(hint.Ecosystem)
+				if !slices.Contains(account.Ecosystems, eco) {
+					eco = "overseas"
+				}
+				reg := strings.ToUpper(strings.TrimSpace(hint.Region))
+				if len(reg) < 2 || len(reg) > 6 {
+					if eco == "domestic" {
+						reg = "CN"
+					} else {
+						reg = "GLOBAL"
+					}
+				}
+				ident := firstNonEmptyStr(hint.Identifier, conn.Label, conn.TokenHint, hint.Platform)
+				if utf8.RuneCountInString(ident) > 200 {
+					ident = string([]rune(ident)[:200])
+				}
+				plat := strings.TrimSpace(hint.Platform)
+				if utf8.RuneCountInString(plat) > 100 {
+					plat = string([]rune(plat)[:100])
+				}
+				lbl := strings.TrimSpace(conn.Label)
+				if strings.EqualFold(lbl, plat) || utf8.RuneCountInString(lbl) > 60 {
+					lbl = ""
+				}
+				acctStatus := "active"
+				if snap.Quota != nil && snap.Quota.AccountDisabled {
+					acctStatus = "restricted"
+				}
+				twoFactor := "none"
+				if snap.Quota != nil && snap.Quota.TwoFactorEnabled != nil && *snap.Quota.TwoFactorEnabled {
+					twoFactor = "totp"
+				}
+
+				newAcct, sErr := qtx.SaveAccount(ctx, queries.SaveAccountParams{
+					ID:              rand.Text(),
+					PresetKey:       hint.PresetKey,
+					Platform:        plat,
+					Label:           lbl,
+					Identifier:      ident,
+					Uid:             "",
+					Category:        cat,
+					Ecosystem:       eco,
+					Region:          reg,
+					Role:            "primary",
+					Status:          acctStatus,
+					AuthMethod:      "password",
+					RecoveryEmail:   "",
+					PhoneHint:       "",
+					TwoFactor:       twoFactor,
+					RecoveryCodes:   "not_applicable",
+					KycStatus:       "none",
+					KycNote:         "",
+					KeepaliveCycle:  "none",
+					KeepaliveDays:   0,
+					NextCheckinDate: "",
+					LastCheckedAt:   "",
+					VaultReference:  "",
+					SecurityUrl:     hint.SecurityURL,
+					Notes:           "",
+					Archived:        0,
+					CreatedAt:       nowNano,
+					UpdatedAt:       nowNano,
+				})
+				if sErr != nil {
+					return conn, SyncStats{}, sErr
+				}
+				conn.AccountID = nullString(newAcct.ID)
+				if _, uErr := tx.ExecContext(ctx, "UPDATE provider_connections SET account_id = ? WHERE id = ?", newAcct.ID, conn.ID); uErr != nil {
+					return conn, SyncStats{}, uErr
+				}
+				stats.AccountsImported++
+			}
+		}
+
+		// Non-destructively enrich existing/matched account posture
+		if targetAcct != nil {
+			twoFactor := targetAcct.TwoFactor
+			acctStatus := targetAcct.Status
+			presetKey := targetAcct.PresetKey
+			secURL := targetAcct.SecurityUrl
+			changed := false
+
+			if snap.Quota != nil {
+				if snap.Quota.TwoFactorEnabled != nil && *snap.Quota.TwoFactorEnabled && twoFactor == "none" {
+					twoFactor = "totp"
+					changed = true
+				}
+				if snap.Quota.AccountDisabled && acctStatus == "active" {
+					acctStatus = "restricted"
+					changed = true
+				}
+			}
+			if snap.AccountHint != nil {
+				if presetKey == "" && snap.AccountHint.PresetKey != "" {
+					presetKey = snap.AccountHint.PresetKey
+					changed = true
+				}
+				if secURL == "" && snap.AccountHint.SecurityURL != "" {
+					secURL = snap.AccountHint.SecurityURL
+					changed = true
+				}
+			}
+
+			if changed {
+				if _, uErr := qtx.SaveAccount(ctx, queries.SaveAccountParams{
+					ID:                targetAcct.ID,
+					PresetKey:         presetKey,
+					Platform:          targetAcct.Platform,
+					Label:             targetAcct.Label,
+					Identifier:        targetAcct.Identifier,
+					Uid:               targetAcct.Uid,
+					Category:          targetAcct.Category,
+					Ecosystem:         targetAcct.Ecosystem,
+					Region:            targetAcct.Region,
+					Role:              targetAcct.Role,
+					Status:            acctStatus,
+					AuthMethod:        targetAcct.AuthMethod,
+					RecoveryAccountID: targetAcct.RecoveryAccountID,
+					RecoveryEmail:     targetAcct.RecoveryEmail,
+					SsoAccountID:      targetAcct.SsoAccountID,
+					PhoneHint:         targetAcct.PhoneHint,
+					TwoFactor:         twoFactor,
+					RecoveryCodes:     targetAcct.RecoveryCodes,
+					KycStatus:         targetAcct.KycStatus,
+					KycNote:           targetAcct.KycNote,
+					KeepaliveCycle:    targetAcct.KeepaliveCycle,
+					KeepaliveDays:     targetAcct.KeepaliveDays,
+					NextCheckinDate:   targetAcct.NextCheckinDate,
+					LastCheckedAt:     targetAcct.LastCheckedAt,
+					VaultReference:    targetAcct.VaultReference,
+					SecurityUrl:       secURL,
+					Notes:             targetAcct.Notes,
+					Archived:          targetAcct.Archived,
+					CreatedAt:         targetAcct.CreatedAt,
+					UpdatedAt:         nowNano,
+				}); uErr != nil {
+					return conn, SyncStats{}, uErr
+				}
+				stats.AccountsUpdated++
+			}
+		}
+	}
+
 	// =========================================================================
 	// Phase 1: Reconcile Synced Servers
 	// =========================================================================
@@ -577,9 +842,9 @@ func (s *Store) ReconcileUnifiedSnapshot(
 		}
 		tagsJSON := mergeTagsLimited(oldSrv.TagsJson, ss.Tags)
 
-		// Preserve existing providerMeta if new sync is overlay-only (e.g. Tailscale enriching a VPS)
+		// Preserve existing providerMeta if new sync is overlay-only (e.g. Tailscale/ZeroTier enriching a VPS)
 		mergedMeta := string(metaJSON)
-		if provider == "tailscale" && oldSrv.ProviderMetaJson != "" && oldSrv.ProviderMetaJson != "{}" {
+		if (provider == "tailscale" || provider == "zerotier") && oldSrv.ProviderMetaJson != "" && oldSrv.ProviderMetaJson != "{}" {
 			var prevMeta cloudsync.ServerProviderMeta
 			if json.Unmarshal([]byte(oldSrv.ProviderMetaJson), &prevMeta) == nil && prevMeta.TrafficTotalBytes > 0 {
 				prevMeta.LastSeenAt = ss.Meta.LastSeenAt

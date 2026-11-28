@@ -10,7 +10,7 @@ import {
   type SyncStats,
 } from '@irm/api-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, App, Button, Input, Modal, Select } from 'antd';
+import { Alert, App, Button, Input, Modal, Segmented, Select } from 'antd';
 import dayjs from 'dayjs';
 import {
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Wallet,
   XCircle,
 } from 'lucide-react';
 import { type CSSProperties, useMemo, useState } from 'react';
@@ -29,13 +30,19 @@ import { type CSSProperties, useMemo, useState } from 'react';
 import { usePreferences } from '../../app/preferences-context';
 import { errorMessage } from '../../shared/errors';
 import { accountDisplayTitle } from '../accounts/utils/account-metrics';
-import { type CloudSyncProviderKey, PROVIDER_BRIEFS } from './provider-matching';
+import {
+  type CloudSyncProviderKey,
+  evaluateQuotaSeverity,
+  formatQuotaAmount,
+  PROVIDER_BRIEFS,
+} from './provider-matching';
 
-export type ProviderSyncScope = 'all' | 'domains' | 'servers' | 'ips';
+export type ProviderSyncScope = 'all' | 'domains' | 'servers' | 'ips' | 'accounts';
 
 function defaultProviderForScope(scope: ProviderSyncScope): CloudSyncProviderKey {
   if (scope === 'servers') return 'tailscale';
   if (scope === 'ips') return 'tailscale';
+  if (scope === 'accounts') return 'openrouter';
   return 'cloudflare';
 }
 
@@ -62,6 +69,7 @@ export function ProviderSyncPanel({
   const { modal, message } = App.useApp();
   const client = useQueryClient();
 
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'accounts' | 'servers' | 'domains'>('all');
   const [selectedKey, setSelectedKey] = useState<string>(
     () => initialProvider ?? defaultProviderForScope(scope),
   );
@@ -82,9 +90,15 @@ export function ProviderSyncPanel({
 
   const availableSpecs = useMemo(() => {
     const all = providersQuery.data?.items ?? [];
-    if (scope === 'all') return all;
+    if (scope === 'all') {
+      if (categoryFilter === 'all') return all;
+      if (categoryFilter === 'servers') {
+        return all.filter(sp => sp.targets.includes('servers') || sp.targets.includes('ips'));
+      }
+      return all.filter(sp => sp.targets.includes(categoryFilter));
+    }
     return all.filter(sp => sp.targets.includes(scope) || sp.key === initialProvider);
-  }, [providersQuery.data, scope, initialProvider]);
+  }, [providersQuery.data, scope, categoryFilter, initialProvider]);
 
   const activeSpec: ProviderMetaSpec | undefined = useMemo(() => {
     if (availableSpecs.length === 0) return undefined;
@@ -115,6 +129,7 @@ export function ProviderSyncPanel({
   const invalidateAll = async () => {
     await Promise.all([
       client.invalidateQueries({ queryKey: ['integrations'] }),
+      client.invalidateQueries({ queryKey: ['accounts'] }),
       client.invalidateQueries({ queryKey: ['domains'] }),
       client.invalidateQueries({ queryKey: ['servers'] }),
       client.invalidateQueries({ queryKey: ['ips'] }),
@@ -123,10 +138,21 @@ export function ProviderSyncPanel({
   };
 
   const formatStatsToast = (s: SyncStats) => {
+    const domTotal = s.domainsImported + s.domainsUpdated;
     const srvTotal = s.serversImported + s.serversUpdated;
     const ipTotal = s.ipsImported + s.ipsUpdated;
+    const accTotal = s.accountsImported + s.accountsUpdated;
+
+    if (s.balanceKnown && domTotal === 0 && srvTotal === 0 && ipTotal === 0) {
+      return t('同步完成：当前可用余额 {amount} · 账号台账已关联校准', {
+        amount: formatQuotaAmount(s.quotaBalance, s.quotaUnit),
+      });
+    }
+    if (s.twoFactorVerified && domTotal === 0 && srvTotal === 0 && ipTotal === 0) {
+      return t('同步完成：账号身份与两步验证状态已核验');
+    }
     if (srvTotal > 0 || ipTotal > 0) {
-      return t(
+      const base = t(
         '同步完成：域名 +{dNew}/更新 {dUpd} · 服务器 +{sNew}/更新 {sUpd} · IP +{iNew}/更新 {iUpd}',
         {
           dNew: s.domainsImported,
@@ -137,6 +163,23 @@ export function ProviderSyncPanel({
           iUpd: s.ipsUpdated,
         },
       );
+      return s.balanceKnown
+        ? `${base} · ${t('余额 {amount}', { amount: formatQuotaAmount(s.quotaBalance, s.quotaUnit) })}`
+        : base;
+    }
+    if (domTotal > 0 || s.zonesTotal > 0) {
+      const base = t('同步完成：新增 {imported} 个域名，更新 {updated} 个域名，串联 {servers} 台服务器与 {ips} 个 IP', {
+        imported: s.domainsImported,
+        updated: s.domainsUpdated,
+        servers: s.serverLinksAdded,
+        ips: s.ipLinksAdded,
+      });
+      return s.balanceKnown
+        ? `${base} · ${t('余额 {amount}', { amount: formatQuotaAmount(s.quotaBalance, s.quotaUnit) })}`
+        : base;
+    }
+    if (accTotal > 0) {
+      return t('同步完成：已自动关联更新账号台账');
     }
     return t('同步完成：新增 {imported} 个域名，更新 {updated} 个域名，串联 {servers} 台服务器与 {ips} 个 IP', {
       imported: s.domainsImported,
@@ -259,7 +302,11 @@ export function ProviderSyncPanel({
     if (ipCount > 0) {
       parts.push(t('{count} IP', { count: ipCount }));
     }
-    if (parts.length === 0) {
+    const accCount = s.accountsImported + s.accountsUpdated;
+    if (accCount > 0 && parts.length === 0) {
+      parts.push(t('已关联账号'));
+    }
+    if (parts.length === 0 && !s.balanceKnown && !s.twoFactorVerified) {
       return t('0 项资产');
     }
     return parts.join(' · ');
@@ -267,6 +314,23 @@ export function ProviderSyncPanel({
 
   return (
     <div className="cf-sync-body">
+      {/* Category Filter for All-Providers View */}
+      {scope === 'all' && (providersQuery.data?.items.length ?? 0) > 10 && (
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <Segmented
+            size="small"
+            value={categoryFilter}
+            onChange={val => setCategoryFilter(val as typeof categoryFilter)}
+            options={[
+              { value: 'all', label: t('全部') },
+              { value: 'accounts', label: t('API 与账号') },
+              { value: 'servers', label: t('云主机与组网') },
+              { value: 'domains', label: t('域名与 DNS') },
+            ]}
+          />
+        </div>
+      )}
+
       {/* Provider Selector Strip */}
       {availableSpecs.length > 1 && (
         <div className="provider-sync-tabs" role="tablist" aria-label={t('选择同步平台')}>
@@ -326,6 +390,13 @@ export function ProviderSyncPanel({
                 : conn.status === 'error'
                   ? t('同步异常')
                   : t('待同步');
+              const statsBadgeText = formatConnStatsBadge(conn);
+              const quotaSeverity = evaluateQuotaSeverity(conn.stats);
+              const quotaPillClass = quotaSeverity === 'danger'
+                ? 'is-danger'
+                : quotaSeverity === 'warn'
+                  ? 'is-warn'
+                  : 'is-safe';
 
               return (
                 <div key={conn.id} className="cf-conn-card">
@@ -377,7 +448,32 @@ export function ProviderSyncPanel({
                   </div>
 
                   <div className="cf-conn-stats-row">
-                    <span className="account-mini-tag">{formatConnStatsBadge(conn)}</span>
+                    {conn.stats.balanceKnown && (
+                      <span className={`account-meta-pill ${quotaPillClass}`}>
+                        <Wallet size={11.5} />
+                        <span>
+                          {t('余额 {amount}', {
+                            amount: formatQuotaAmount(conn.stats.quotaBalance, conn.stats.quotaUnit),
+                          })}
+                        </span>
+                      </span>
+                    )}
+                    {conn.stats.quotaUsedMonth > 0 && (
+                      <span className="account-mini-tag">
+                        {t('已用 {amount}', {
+                          amount: formatQuotaAmount(conn.stats.quotaUsedMonth, conn.stats.quotaUnit),
+                        })}
+                      </span>
+                    )}
+                    {conn.stats.twoFactorVerified && (
+                      <span className="account-meta-pill is-safe">
+                        <ShieldCheck size={11.5} />
+                        <span>{t('2FA 已核验')}</span>
+                      </span>
+                    )}
+                    {statsBadgeText && (
+                      <span className="account-mini-tag">{statsBadgeText}</span>
+                    )}
                     {conn.scopes.map(s => (
                       <span key={s} className="cf-scope-chip">{s}</span>
                     ))}
@@ -555,12 +651,14 @@ export function ProviderSyncModal({
   onClose,
   scope = 'all',
   initialProvider,
+  initialAccountId,
   accounts,
 }: {
   open: boolean;
   onClose: () => void;
   scope?: ProviderSyncScope;
   initialProvider?: CloudSyncProviderKey;
+  initialAccountId?: string;
   accounts: Account[];
 }) {
   const { t } = usePreferences();
@@ -571,22 +669,26 @@ export function ProviderSyncModal({
       ? t('云平台服务器与组网同步')
       : scope === 'ips'
         ? t('云平台 IP 与组网节点同步')
-        : t('云平台只读资产同步');
+        : scope === 'accounts'
+          ? t('API 额度监控与平台同步')
+          : t('云平台只读资产同步');
 
   const modalSubtitle = scope === 'domains'
-    ? t('支持 Cloudflare、阿里云、腾讯云 DNSPod、Porkbun、Spaceship、DigitalOcean、Vercel 等平台一键同步托管域名、到期日与 DNS 拓扑。')
+    ? t('支持 Cloudflare、阿里云、腾讯云 DNSPod、Porkbun、Spaceship、Dynadot、NameSilo、Vultr、Linode、DigitalOcean、Vercel 一键同步域名到期日与 DNS 拓扑。')
     : scope === 'servers'
-      ? t('支持 Tailscale 组网、阿里云、腾讯云轻量/CVM、Hetzner、DigitalOcean、搬瓦工 KiwiVM 自动导入主机规格、到期日与月度账单流量。')
+      ? t('支持 Tailscale、ZeroTier、阿里云、腾讯云、Hetzner、DigitalOcean、Vultr、Linode、搬瓦工自动导入主机规格、到期日与流量。')
       : scope === 'ips'
-        ? t('支持 Tailscale 100.x 组网节点、Hetzner、DigitalOcean、搬瓦工、阿里云、腾讯云自动同步公网/内网 IP 与封禁状态。')
-        : t('通过最小只读权限 API 自动同步名下域名、服务器与 IP 节点，并按解析与地址拓扑自动串联。');
+        ? t('支持 Tailscale、ZeroTier 组网节点与 Hetzner、DigitalOcean、Vultr、Linode、搬瓦工、阿里云、腾讯云自动同步公网/内网 IP。')
+        : scope === 'accounts'
+          ? t('支持 OpenRouter、DeepSeek、TikHub、302.AI、New API / One API 中转站、Apify、Firecrawl、GitHub、Vultr、NameSilo 实时监控可用余额与账号安全状态。')
+          : t('通过最小只读权限 API 自动同步名下域名、服务器、IP 节点与 API 账户余额，并按解析与归属自动串联。');
 
   return (
     <Modal
       open={open}
       onCancel={onClose}
       footer={null}
-      width={660}
+      width={680}
       centered
       destroyOnHidden
       className="cf-sync-modal"
@@ -606,6 +708,7 @@ export function ProviderSyncModal({
         active={open}
         scope={scope}
         initialProvider={initialProvider}
+        initialAccountId={initialAccountId}
         accounts={accounts}
         onCancel={onClose}
       />

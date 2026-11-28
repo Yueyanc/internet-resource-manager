@@ -775,3 +775,514 @@ func (a *BandwagonAdapter) Fetch(ctx context.Context, creds Credentials) (Unifie
 
 	return snap, nil
 }
+
+// ============================================================================
+// 4. Vultr API v2 (Instances + Bandwidth + DNS + Account Credit)
+// ============================================================================
+
+type VultrAdapter struct {
+	BaseURL    string
+	HTTPClient *http.Client
+}
+
+func (a *VultrAdapter) ProviderKey() string { return "vultr" }
+
+func (a *VultrAdapter) baseURL() string {
+	if strings.TrimSpace(a.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+	}
+	return "https://api.vultr.com/v2"
+}
+
+func (a *VultrAdapter) ValidateCredentials(creds Credentials) (Credentials, string, error) {
+	key := creds.Get("apiKey")
+	if key == "" {
+		key = creds.Get("apiToken")
+	}
+	if len(key) < 12 || strings.ContainsAny(key, " \t\r\n") {
+		return nil, "", ErrInvalidCredentials
+	}
+	return Credentials{"apiKey": key}, MaskSecret(key), nil
+}
+
+func (a *VultrAdapter) Fetch(ctx context.Context, creds Credentials) (UnifiedSnapshot, error) {
+	clean, _, err := a.ValidateCredentials(creds)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	key := clean.Get("apiKey")
+
+	snap := UnifiedSnapshot{Provider: "vultr"}
+	anyPermitted := false
+
+	var acctPayload struct {
+		Account struct {
+			Name           string   `json:"name"`
+			Email          string   `json:"email"`
+			Balance        float64  `json:"balance"`
+			PendingCharges float64  `json:"pending_charges"`
+			ACLs           []string `json:"acls"`
+		} `json:"account"`
+	}
+	if code, _, aErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/account", key, nil, &acctPayload); aErr == nil {
+		anyPermitted = true
+		snap.Scopes = append(snap.Scopes, "account:read")
+		ident := firstNonEmpty(acctPayload.Account.Email, acctPayload.Account.Name)
+		if ident != "" {
+			snap.AccountNames = []string{ident}
+		}
+		// Vultr uses negative balance for prepaid credit (e.g. -50.00 = $50 credit).
+		var remCredit float64
+		creditKnown := acctPayload.Account.Balance < 0
+		if creditKnown {
+			remCredit = roundMoney(math.Max(0, (-acctPayload.Account.Balance)-acctPayload.Account.PendingCharges))
+		}
+		snap.Quota = &QuotaSnapshot{
+			Balance:      remCredit,
+			BalanceKnown: creditKnown,
+			Unit:         "USD",
+			UsedMonth:    roundMoney(math.Max(0, acctPayload.Account.PendingCharges)),
+		}
+		snap.AccountHint = &SyncedAccountHint{
+			PresetKey:   "vultr",
+			Platform:    "Vultr",
+			Identifier:  ident,
+			Category:    "dev_cloud",
+			Ecosystem:   "overseas",
+			Region:      "US",
+			SecurityURL: "https://my.vultr.com/settings/#settingsapi",
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	var instPayload struct {
+		Instances []struct {
+			ID               string   `json:"id"`
+			OS               string   `json:"os"`
+			RAM              int64    `json:"ram"`
+			Disk             int64    `json:"disk"`
+			MainIP           string   `json:"main_ip"`
+			VcpuCount        int64    `json:"vcpu_count"`
+			Region           string   `json:"region"`
+			Plan             string   `json:"plan"`
+			Status           string   `json:"status"`
+			PowerStatus      string   `json:"power_status"`
+			V6MainIP         string   `json:"v6_main_ip"`
+			InternalIP       string   `json:"internal_ip"`
+			Label            string   `json:"label"`
+			Hostname         string   `json:"hostname"`
+			AllowedBandwidth float64  `json:"allowed_bandwidth"`
+			Tags             []string `json:"tags"`
+		} `json:"instances"`
+	}
+	if code, _, iErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/instances?per_page=100", key, nil, &instPayload); iErr == nil {
+		anyPermitted = true
+		snap.Scopes = append(snap.Scopes, "instances:read")
+		monthPrefix := time.Now().UTC().Format("2006-01-")
+
+		for idx, inst := range instPayload.Instances {
+			extID := "vultr:" + inst.ID
+			name := firstNonEmpty(inst.Label, inst.Hostname, "vultr-"+inst.Region)
+			host := firstNonEmpty(inst.Hostname, name)
+			region := normalizeRegionCode(inst.Region)
+			status := "active"
+			if strings.EqualFold(inst.PowerStatus, "stopped") || strings.EqualFold(inst.Status, "suspended") {
+				status = "standby"
+			}
+			v4 := strings.TrimSpace(inst.MainIP)
+			if v4 == "0.0.0.0" {
+				v4 = ""
+			}
+			v6 := strings.TrimSpace(inst.V6MainIP)
+			if pfx, perr := netip.ParsePrefix(v6); perr == nil {
+				v6 = pfx.Addr().String()
+			}
+
+			trafficGB := int64(math.Round(inst.AllowedBandwidth))
+			totalBytes := trafficGB * 1024 * 1024 * 1024
+			var usedBytes int64
+			if idx < 30 && inst.ID != "" {
+				var bwPayload struct {
+					Bandwidth map[string]struct {
+						IncomingBytes int64 `json:"incoming_bytes"`
+						OutgoingBytes int64 `json:"outgoing_bytes"`
+					} `json:"bandwidth"`
+				}
+				if _, _, bwErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/instances/"+url.PathEscape(inst.ID)+"/bandwidth", key, nil, &bwPayload); bwErr == nil {
+					var sumIn, sumOut int64
+					for day, entry := range bwPayload.Bandwidth {
+						if strings.HasPrefix(day, monthPrefix) {
+							sumIn += entry.IncomingBytes
+							sumOut += entry.OutgoingBytes
+						}
+					}
+					if sumIn > sumOut {
+						usedBytes = sumIn
+					} else {
+						usedBytes = sumOut
+					}
+				}
+			}
+
+			snap.Servers = append(snap.Servers, SyncedServer{
+				ExternalID:      extID,
+				PresetKey:       "vultr",
+				Name:            name,
+				Hostname:        host,
+				ProviderName:    "Vultr",
+				Kind:            "vps",
+				Status:          status,
+				Region:          region,
+				Datacenter:      inst.Region,
+				OS:              inst.OS,
+				Arch:            "amd64",
+				CPUCores:        inst.VcpuCount,
+				MemoryMB:        inst.RAM,
+				DiskGB:          inst.Disk,
+				DiskType:        "nvme",
+				TrafficGB:       trafficGB,
+				TrafficRule:     "out",
+				TrafficResetDay: 1,
+				IPv4:            v4,
+				IPv6:            v6,
+				PrivateIP:       strings.TrimSpace(inst.InternalIP),
+				SSHPort:         22,
+				ConsoleURL:      "https://my.vultr.com/subs/?id=" + url.QueryEscape(inst.ID),
+				Tags:            append([]string{"Vultr"}, inst.Tags...),
+				Meta: ServerProviderMeta{
+					Provider:          "vultr",
+					ExternalID:        inst.ID,
+					Plan:              inst.Plan,
+					TrafficUsedBytes:  usedBytes,
+					TrafficTotalBytes: totalBytes,
+					Suspended:         strings.EqualFold(inst.Status, "suspended"),
+				},
+			})
+
+			if v4 != "" {
+				snap.IPs = append(snap.IPs, SyncedIP{
+					ExternalID:     "vultr-ip4:" + inst.ID,
+					PresetKey:      "vultr",
+					Address:        v4,
+					NetworkScope:   "overseas_exit",
+					Category:       "cloud_vps",
+					ProviderName:   "Vultr",
+					Label:          name,
+					Region:         region,
+					City:           strings.ToUpper(inst.Region),
+					ASNType:        "hosting",
+					OriginType:     "native",
+					Role:           "primary",
+					Status:         "active",
+					RiskLevel:      "unassessed",
+					HostExternalID: extID,
+					HostLabel:      name,
+					ConsoleURL:     "https://my.vultr.com/subs/?id=" + url.QueryEscape(inst.ID),
+					Tags:           []string{"Vultr"},
+				})
+			}
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	var domPayload struct {
+		Domains []struct {
+			Domain string `json:"domain"`
+		} `json:"domains"`
+	}
+	if code, _, dErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/domains?per_page=100", key, nil, &domPayload); dErr == nil {
+		anyPermitted = true
+		snap.Scopes = append(snap.Scopes, "dns:read")
+		for idx, dom := range domPayload.Domains {
+			zName := strings.ToLower(strings.TrimSpace(dom.Domain))
+			if zName == "" {
+				continue
+			}
+			var recs []SyncedDNSRecord
+			if idx < 35 {
+				var recPayload struct {
+					Records []struct {
+						ID   string `json:"id"`
+						Type string `json:"type"`
+						Name string `json:"name"`
+						Data string `json:"data"`
+						TTL  int    `json:"ttl"`
+					} `json:"records"`
+				}
+				if _, _, rErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/domains/"+url.PathEscape(zName)+"/records?per_page=100", key, nil, &recPayload); rErr == nil {
+					for _, r := range recPayload.Records {
+						if r.Type == "NS" || r.Type == "SOA" {
+							continue
+						}
+						fqdn := zName
+						if r.Name != "" && r.Name != "@" {
+							fqdn = r.Name + "." + zName
+						}
+						recs = append(recs, SyncedDNSRecord{
+							ID:      r.ID,
+							Type:    r.Type,
+							Name:    fqdn,
+							Content: strings.Trim(r.Data, "."),
+							TTL:     r.TTL,
+						})
+					}
+				}
+			}
+			snap.Zones = append(snap.Zones, ZoneSnapshot{
+				ZoneID:          "vultr:" + zName,
+				Name:            zName,
+				Status:          "active",
+				DNSProviderName: "Vultr DNS",
+				ConsoleURL:      "https://my.vultr.com/dns/",
+				Records:         recs,
+			})
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	if !anyPermitted {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+	return snap, nil
+}
+
+// ============================================================================
+// 5. Linode / Akamai Cloud API v4 (Linodes + Transfer + DNS Domains)
+// ============================================================================
+
+type LinodeAdapter struct {
+	BaseURL    string
+	HTTPClient *http.Client
+}
+
+func (a *LinodeAdapter) ProviderKey() string { return "linode" }
+
+func (a *LinodeAdapter) baseURL() string {
+	if strings.TrimSpace(a.BaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(a.BaseURL), "/")
+	}
+	return "https://api.linode.com/v4"
+}
+
+func (a *LinodeAdapter) ValidateCredentials(creds Credentials) (Credentials, string, error) {
+	tok := creds.Get("apiToken")
+	if len(tok) < 16 || strings.ContainsAny(tok, " \t\r\n") {
+		return nil, "", ErrInvalidCredentials
+	}
+	return Credentials{"apiToken": tok}, MaskSecret(tok), nil
+}
+
+func (a *LinodeAdapter) Fetch(ctx context.Context, creds Credentials) (UnifiedSnapshot, error) {
+	clean, _, err := a.ValidateCredentials(creds)
+	if err != nil {
+		return UnifiedSnapshot{}, err
+	}
+	tok := clean.Get("apiToken")
+
+	snap := UnifiedSnapshot{Provider: "linode"}
+	anyPermitted := false
+
+	var profileResp struct {
+		Username string `json:"username"`
+		Email    string `json:"email"`
+	}
+	if code, _, pErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/profile", tok, nil, &profileResp); pErr == nil {
+		anyPermitted = true
+		if ident := firstNonEmpty(profileResp.Username, profileResp.Email); ident != "" {
+			snap.AccountNames = []string{ident}
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	var linPayload struct {
+		Data []struct {
+			ID     int64    `json:"id"`
+			Label  string   `json:"label"`
+			Region string   `json:"region"`
+			Image  string   `json:"image"`
+			Type   string   `json:"type"`
+			Status string   `json:"status"`
+			IPv4   []string `json:"ipv4"`
+			IPv6   string   `json:"ipv6"`
+			Tags   []string `json:"tags"`
+			Specs  struct {
+				Disk     int64 `json:"disk"`
+				Memory   int64 `json:"memory"`
+				Vcpus    int64 `json:"vcpus"`
+				Transfer int64 `json:"transfer"`
+			} `json:"specs"`
+		} `json:"data"`
+	}
+	if code, _, lErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/linode/instances?page_size=100", tok, nil, &linPayload); lErr == nil {
+		anyPermitted = true
+		snap.Scopes = append(snap.Scopes, "linodes:read_only")
+
+		for idx, inst := range linPayload.Data {
+			extID := fmt.Sprintf("linode:%d", inst.ID)
+			name := firstNonEmpty(inst.Label, fmt.Sprintf("linode-%d", inst.ID))
+			region := normalizeRegionCode(inst.Region)
+			status := "active"
+			if inst.Status == "offline" || inst.Status == "shutting_down" || inst.Status == "stopped" {
+				status = "standby"
+			}
+
+			var pubV4, privV4 string
+			for _, rawIP := range inst.IPv4 {
+				if addr, perr := netip.ParseAddr(strings.TrimSpace(rawIP)); perr == nil {
+					if addr.IsPrivate() {
+						if privV4 == "" {
+							privV4 = addr.String()
+						}
+					} else if pubV4 == "" {
+						pubV4 = addr.String()
+					}
+				}
+			}
+			v6 := strings.TrimSpace(inst.IPv6)
+			if pfx, perr := netip.ParsePrefix(v6); perr == nil {
+				v6 = pfx.Addr().String()
+			}
+
+			osLabel := strings.TrimPrefix(strings.TrimSpace(inst.Image), "linode/")
+			diskGB := inst.Specs.Disk / 1024
+			trafficGB := inst.Specs.Transfer
+			totalBytes := trafficGB * 1024 * 1024 * 1024
+			var usedBytes int64
+			if idx < 30 {
+				var tfResp struct {
+					Used int64 `json:"used"`
+				}
+				if _, _, tErr := doBearerGetJSON(ctx, a.HTTPClient, fmt.Sprintf("%s/linode/instances/%d/transfer", a.baseURL(), inst.ID), tok, nil, &tfResp); tErr == nil {
+					usedBytes = tfResp.Used
+				}
+			}
+
+			consoleURL := fmt.Sprintf("https://cloud.linode.com/linodes/%d", inst.ID)
+			snap.Servers = append(snap.Servers, SyncedServer{
+				ExternalID:      extID,
+				PresetKey:       "linode",
+				Name:            name,
+				Hostname:        name,
+				ProviderName:    "Linode (Akamai)",
+				Kind:            "vps",
+				Status:          status,
+				Region:          region,
+				Datacenter:      inst.Region,
+				OS:              osLabel,
+				Arch:            "amd64",
+				CPUCores:        inst.Specs.Vcpus,
+				MemoryMB:        inst.Specs.Memory,
+				DiskGB:          diskGB,
+				DiskType:        "ssd",
+				TrafficGB:       trafficGB,
+				TrafficRule:     "out",
+				TrafficResetDay: 1,
+				IPv4:            pubV4,
+				IPv6:            v6,
+				PrivateIP:       privV4,
+				SSHPort:         22,
+				ConsoleURL:      consoleURL,
+				Tags:            append([]string{"Linode"}, inst.Tags...),
+				Meta: ServerProviderMeta{
+					Provider:          "linode",
+					ExternalID:        strconv.FormatInt(inst.ID, 10),
+					Plan:              inst.Type,
+					TrafficUsedBytes:  usedBytes,
+					TrafficTotalBytes: totalBytes,
+				},
+			})
+
+			if pubV4 != "" {
+				snap.IPs = append(snap.IPs, SyncedIP{
+					ExternalID:     fmt.Sprintf("linode-ip4:%d", inst.ID),
+					PresetKey:      "linode",
+					Address:        pubV4,
+					NetworkScope:   "overseas_exit",
+					Category:       "cloud_vps",
+					ProviderName:   "Linode (Akamai)",
+					Label:          name,
+					Region:         region,
+					City:           inst.Region,
+					ASNType:        "hosting",
+					OriginType:     "native",
+					Role:           "primary",
+					Status:         "active",
+					RiskLevel:      "unassessed",
+					HostExternalID: extID,
+					HostLabel:      name,
+					ConsoleURL:     consoleURL,
+					Tags:           []string{"Linode"},
+				})
+			}
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	var domPayload struct {
+		Data []struct {
+			ID     int64  `json:"id"`
+			Domain string `json:"domain"`
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	if code, _, dErr := doBearerGetJSON(ctx, a.HTTPClient, a.baseURL()+"/domains?page_size=100", tok, nil, &domPayload); dErr == nil {
+		anyPermitted = true
+		snap.Scopes = append(snap.Scopes, "domains:read_only")
+		for idx, dom := range domPayload.Data {
+			zName := strings.ToLower(strings.TrimSpace(dom.Domain))
+			if zName == "" {
+				continue
+			}
+			var recs []SyncedDNSRecord
+			if idx < 35 {
+				var recPayload struct {
+					Data []struct {
+						ID     int64  `json:"id"`
+						Type   string `json:"type"`
+						Name   string `json:"name"`
+						Target string `json:"target"`
+						TTLSec int    `json:"ttl_sec"`
+					} `json:"data"`
+				}
+				if _, _, rErr := doBearerGetJSON(ctx, a.HTTPClient, fmt.Sprintf("%s/domains/%d/records?page_size=100", a.baseURL(), dom.ID), tok, nil, &recPayload); rErr == nil {
+					for _, r := range recPayload.Data {
+						if r.Type == "NS" || r.Type == "SOA" {
+							continue
+						}
+						fqdn := zName
+						if r.Name != "" && r.Name != "@" {
+							fqdn = r.Name + "." + zName
+						}
+						recs = append(recs, SyncedDNSRecord{
+							ID:      strconv.FormatInt(r.ID, 10),
+							Type:    r.Type,
+							Name:    fqdn,
+							Content: strings.Trim(r.Target, "."),
+							TTL:     r.TTLSec,
+						})
+					}
+				}
+			}
+			snap.Zones = append(snap.Zones, ZoneSnapshot{
+				ZoneID:          fmt.Sprintf("linode:%d", dom.ID),
+				Name:            zName,
+				Status:          firstNonEmpty(strings.ToLower(dom.Status), "active"),
+				DNSProviderName: "Linode DNS",
+				ConsoleURL:      fmt.Sprintf("https://cloud.linode.com/domains/%d", dom.ID),
+				Records:         recs,
+			})
+		}
+	} else if code == http.StatusUnauthorized {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+
+	if !anyPermitted {
+		return UnifiedSnapshot{}, ErrInvalidCredentials
+	}
+	return snap, nil
+}

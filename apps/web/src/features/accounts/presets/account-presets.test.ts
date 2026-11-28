@@ -14,7 +14,8 @@ describe('accountPresets', () => {
       seen.add(preset.key);
       const accountSvg = path.resolve(import.meta.dirname, `../assets/brands/${preset.iconKey}.svg`);
       const sharedSvg = path.resolve(import.meta.dirname, `../../subscriptions/assets/brands/${preset.iconKey}.svg`);
-      const target = existsSync(accountSvg) ? accountSvg : sharedSvg;
+      const domainSvg = path.resolve(import.meta.dirname, `../../domains/assets/brands/${preset.iconKey}.svg`);
+      const target = existsSync(accountSvg) ? accountSvg : existsSync(sharedSvg) ? sharedSvg : domainSvg;
       expect(existsSync(target), `Missing SVG for ${preset.key} (${preset.iconKey})`).toBe(true);
       const content = readFileSync(target, 'utf8');
       expect(content).toContain('<svg');
@@ -34,10 +35,11 @@ describe('accountPresets', () => {
     expect(filterAccountPresets('美区', 'popular').map(item => item.key)).toContain('apple');
     expect(filterAccountPresets('163', 'popular').map(item => item.key)).toContain('netease_mail');
     expect(filterAccountPresets('tikhub', 'popular').map(item => item.key)).toContain('tikhub');
+    expect(filterAccountPresets('deepseek', 'popular').map(item => item.key)).toContain('deepseek');
     expect(filterAccountPresets('社媒数据', 'popular').map(item => item.key)).toContain('tikhub');
     expect(filterAccountPresets('中转', 'popular').map(item => item.key)).toContain('new_api');
     expect(filterAccountPresets('', 'api_platform').map(item => item.key)).toEqual(
-      expect.arrayContaining(['tikhub', 'openrouter', 'siliconflow', 'ai_302', 'rapidapi', 'new_api']),
+      expect.arrayContaining(['tikhub', 'openrouter', 'deepseek', 'siliconflow', 'ai_302', 'rapidapi', 'new_api']),
     );
   });
 
@@ -47,6 +49,9 @@ describe('accountPresets', () => {
     expect(resolveAccountPreset({ presetKey: '', platform: 'Proton Mail' })?.key).toBe('proton');
     expect(resolveAccountPreset({ presetKey: '', platform: 'TikHub 爬虫主力' })?.key).toBe('tikhub');
     expect(resolveAccountPreset({ presetKey: '', platform: 'OpenRouter' })?.key).toBe('openrouter');
+    expect(resolveAccountPreset({ presetKey: '', platform: 'DeepSeek 开放平台' })?.key).toBe('deepseek');
+    expect(resolveAccountPreset({ presetKey: '', platform: 'Vultr VPS' })?.key).toBe('vultr');
+    expect(resolveAccountPreset({ presetKey: '', platform: 'NameSilo' })?.key).toBe('namesilo');
     expect(resolveAccountPreset({ presetKey: '', platform: '硅基流动' })?.key).toBe('siliconflow');
     expect(resolveAccountPreset({ presetKey: '', platform: 'One API 公益站' })?.key).toBe('new_api');
     expect(resolveAccountPreset({ presetKey: '', platform: 'Private Intranet SSO' })).toBeUndefined();

@@ -206,6 +206,7 @@ func NewAgentHandler(store *storage.Store, opts ...Option) http.Handler {
 func NewHandler(store *storage.Store, frontend http.Handler, opts ...Option) http.Handler {
 	cfg := buildHandlerConfig(opts...)
 	authentication := &authHandler{store: store, trustProxy: cfg.trustProxy}
+	shares := newShareHandler(store, authentication)
 	gateway := newAgentGateway(store, cfg.ipLookuper, cfg.agentBinDir, cfg.trustProxy)
 	updaterSvc := cfg.updaterSvc
 	if updaterSvc == nil {
@@ -252,6 +253,7 @@ func NewHandler(store *storage.Store, frontend http.Handler, opts ...Option) htt
 			})
 		})
 		authentication.routes(api)
+		shares.publicRoutes(api)
 		api.Group(func(private chi.Router) {
 			private.Use(authentication.require)
 			authentication.privateRoutes(private)
@@ -260,6 +262,7 @@ func NewHandler(store *storage.Store, frontend http.Handler, opts ...Option) htt
 			subscriptionRoutes(private, store, cfg.fxFetcher)
 			accountRoutes(private, store)
 			vaultRoutes(private, store)
+			shares.privateRoutes(private)
 			ipRoutes(private, store, cfg.ipLookuper, cfg.ipProber)
 			serverRoutes(private, store, cfg.ipLookuper)
 			systemRoutes(private, store, updaterSvc, cfg.restartFn, autoRunner)

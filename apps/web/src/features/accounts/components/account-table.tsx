@@ -1,7 +1,7 @@
 import type { Account } from '@irm/api-client';
 import { App, Button, Dropdown, Table, Tooltip } from 'antd';
 import dayjs from 'dayjs';
-import { ArrowUpRight, CheckCircle2, Copy, Eye, KeyRound, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
+import { ArrowUpRight, CheckCircle2, Copy, Eye, KeyRound, MoreHorizontal, Pencil, Share2, Trash2 } from 'lucide-react';
 
 import { usePreferences } from '../../../app/preferences-context';
 import {
@@ -22,6 +22,7 @@ export function AccountTable({
   loading,
   onDetails,
   onEdit,
+  onShare,
   onCheckin,
   onDelete,
   checkingId,
@@ -32,6 +33,7 @@ export function AccountTable({
   loading: boolean;
   onDetails: (value: Account) => void;
   onEdit: (value: Account) => void;
+  onShare?: (value: Account) => void;
   onCheckin: (value: Account) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
   checkingId?: string;
@@ -208,6 +210,7 @@ export function AccountTable({
                     items: [
                       { key: 'details', label: t('查看详情'), icon: <Eye size={14} /> },
                       { key: 'edit', label: t('编辑账号'), icon: <Pencil size={14} /> },
+                      ...(onShare && !row.archived ? [{ key: 'share', label: t('分享账号'), icon: <Share2 size={14} /> }] : []),
                       ...(row.keepaliveCycle !== 'none'
                         ? [{ key: 'checkin', label: t('确认已保活'), icon: <CheckCircle2 size={14} />, disabled: row.archived || busy }]
                         : []),
@@ -219,6 +222,7 @@ export function AccountTable({
                     onClick: ({ key }) => {
                       if (key === 'details') onDetails(row);
                       if (key === 'edit') onEdit(row);
+                      if (key === 'share') onShare?.(row);
                       if (key === 'checkin') {
                         modal.confirm({
                           title: t('确认已完成登录保活？'),

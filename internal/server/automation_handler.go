@@ -38,6 +38,7 @@ type InspectionSummary struct {
 	ExpiringCount         int      `json:"expiringCount"`
 	OfflineServers        int      `json:"offlineServers"`
 	TrafficAlerts         int      `json:"trafficAlerts"`
+	LowBalanceAlerts      int      `json:"lowBalanceAlerts"`
 	NotificationsSent     []string `json:"notificationsSent"`
 	ChannelErrors         []string `json:"channelErrors"`
 }
@@ -531,8 +532,55 @@ func (ar *AutomationRunner) RunInspection(ctx context.Context, force bool) (Insp
 		}
 	}
 
-	// 4. Expiring assets evaluation (subscriptions, domains, account keepalive, IP review).
-	var digestLines []string
+	// 3b. API quota / prepaid balance & account posture anomaly checks.
+	var quotaDigestLines []string
+	conns, _ := ar.store.ListProviderConnections(ctx)
+	for _, conn := range conns {
+		if conn.Status != "ok" || conn.StatsJson == "" {
+			continue
+		}
+		var st storage.SyncStats
+		if err := json.Unmarshal([]byte(conn.StatsJson), &st); err != nil || !st.QuotaTracked {
+			continue
+		}
+		connLabel := strings.TrimSpace(conn.Label)
+		if connLabel == "" {
+			connLabel = conn.Provider
+		}
+
+		if st.KeyExpiresAt != "" {
+			if rem, ok := daysBetweenYMD(today, st.KeyExpiresAt); ok && rem <= cfg.ExpiryLeadDays {
+				quotaDigestLines = append(quotaDigestLines, fmt.Sprintf("• [密钥/配额到期] %s：%s（%s）", connLabel, formatRemainText(rem), st.KeyExpiresAt))
+			}
+		}
+
+		if st.AccountDisabled {
+			summary.LowBalanceAlerts++
+			if state.LowBalanceAlerted[conn.ID] != "disabled" {
+				realtimeAlerts = append(realtimeAlerts, fmt.Sprintf("• [账号受限] %s 平台反馈账号已被停用或受限", connLabel))
+				state.LowBalanceAlerted[conn.ID] = "disabled"
+			}
+			continue
+		}
+
+		if st.BalanceKnown && cfg.LowBalanceThresholdUSD > 0 {
+			thresh := quotaThresholdInUnit(cfg.LowBalanceThresholdUSD, st.QuotaUnit)
+			if st.QuotaBalance <= thresh {
+				summary.LowBalanceAlerts++
+				if _, already := state.LowBalanceAlerted[conn.ID]; !already {
+					realtimeAlerts = append(realtimeAlerts, fmt.Sprintf("• [余额预警] %s 当前可用余额仅剩 %s", connLabel, formatQuotaValue(st.QuotaBalance, st.QuotaUnit)))
+					state.LowBalanceAlerted[conn.ID] = nowUTC
+				}
+			} else {
+				delete(state.LowBalanceAlerted, conn.ID)
+			}
+		} else if state.LowBalanceAlerted[conn.ID] == "disabled" {
+			delete(state.LowBalanceAlerted, conn.ID)
+		}
+	}
+
+	// 4. Expiring assets evaluation (subscriptions, domains, account keepalive, IP review, API key expiry).
+	digestLines := append([]string{}, quotaDigestLines...)
 	subs, _ := ar.store.ListSubscriptions(ctx)
 	for _, sub := range subs {
 		if sub.Archived != 0 {
@@ -621,6 +669,31 @@ func (ar *AutomationRunner) RunInspection(ctx context.Context, force bool) (Insp
 
 	_ = ar.store.UpdateAutomationRunState(ctx, state, nowUTC, status, errMsg)
 	return summary, nil
+}
+
+func quotaThresholdInUnit(baseUSD float64, unit string) float64 {
+	switch strings.ToUpper(strings.TrimSpace(unit)) {
+	case "CNY", "RMB":
+		return baseUSD * 7.0
+	case "CREDITS":
+		return baseUSD * 20.0
+	default:
+		return baseUSD
+	}
+}
+
+func formatQuotaValue(val float64, unit string) string {
+	u := strings.ToUpper(strings.TrimSpace(unit))
+	switch u {
+	case "CNY", "RMB":
+		return fmt.Sprintf("¥%.2f CNY", val)
+	case "CREDITS":
+		return fmt.Sprintf("%.0f Credits", val)
+	case "USD", "":
+		return fmt.Sprintf("$%.2f USD", val)
+	default:
+		return fmt.Sprintf("%.2f %s", val, unit)
+	}
 }
 
 func formatRemainText(days int) string {
